@@ -151,6 +151,32 @@ def terminal_session(sid, path):
                       if t and not t.startswith("<")), "Untitled")
     return (os.path.getmtime(path) * 1000, " ".join(title.split())[:120], cwd, sid)
 
+def cached_sessions(paths):
+    """Terminal sessions, reading only the transcripts that changed since last time."""
+    file = os.path.dirname(NAMES) + "/sessions.json"
+    try:
+        with open(file) as f: old = json.load(f)
+    except (OSError, ValueError): old = {}
+    if not isinstance(old, dict): old = {}
+    new = {}
+    for sid, path in paths.items():
+        try:
+            st = os.stat(path)
+            stamp = [path, st.st_mtime_ns, st.st_size]
+            kept = old.get(sid)
+            if kept and kept[0] == stamp: new[sid] = kept
+            else:
+                s = terminal_session(sid, path)
+                new[sid] = [stamp, list(s) if s else None]
+        except OSError: continue
+    if new != old:
+        os.makedirs(os.path.dirname(file), mode=0o700, exist_ok=True)
+        tmp = f"{file}.{os.getpid()}"
+        with open(tmp, "w") as f: json.dump(new, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, file)
+    return {sid: tuple(s) for sid, (_, s) in new.items() if s and os.path.isdir(s[2])}
+
 def sessions():
     have, known, out = transcripts(), set(), {}
     for p in glob.glob(SUPPORT + "/claude-code-sessions/*/*/local_*.json"):
@@ -163,11 +189,7 @@ def sessions():
         if sid in have and not m.get("isArchived") and os.path.isdir(m.get("cwd") or ""):
             when = max(m.get("lastActivityAt") or 0, os.path.getmtime(have[sid]) * 1000)
             out[sid] = (when, m.get("title") or "Untitled", m["cwd"], sid)
-    for sid, path in have.items():
-        if sid in known: continue
-        try: s = terminal_session(sid, path)
-        except OSError: continue
-        if s: out[sid] = s
+    out.update(cached_sessions({sid: p for sid, p in have.items() if sid not in known}))
     return sorted(out.values(), reverse=True)
 
 def running():

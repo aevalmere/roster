@@ -77,6 +77,21 @@ class Sessions(Base):
         _, cwd = self.transcript(ASK, REPLY, {"type": "ai-title", "aiTitle": "My title"})
         self.assertEqual([s[1:] for s in roster.sessions()], [("My title", cwd, "abc")])
 
+    def test_only_changed_sessions_are_read_again(self):
+        path, cwd = self.transcript(ASK, {"type": "ai-title", "aiTitle": "One"})
+        self.assertEqual(roster.sessions()[0][1], "One")
+        with mock.patch.object(roster, "ends", side_effect=AssertionError("read again")):
+            self.assertEqual(roster.sessions()[0][1], "One")
+        with open(path, "a") as f: f.write(json.dumps({"type": "ai-title", "aiTitle": "Two"}) + "\n")
+        self.assertEqual(roster.sessions()[0][1], "Two")
+        os.remove(path); self.assertEqual(roster.sessions(), [])
+
+    def test_damaged_list_is_rebuilt(self):
+        self.transcript(ASK, {"type": "ai-title", "aiTitle": "One"})
+        for bad in ("{", "[]"):
+            with open(self.dir + "/state/sessions.json", "w") as f: f.write(bad)
+            self.assertEqual(roster.sessions()[0][1], "One")
+
     def test_automated_runs_hidden(self):
         self.transcript(dict(ASK, entrypoint="sdk-cli")); self.assertEqual(roster.sessions(), [])
 

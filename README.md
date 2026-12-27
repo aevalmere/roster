@@ -54,7 +54,7 @@ What you get:
 - Every other tool does its own sign-in. Roster gives each Codex, Gemini CLI and Copilot account its own folder in `~/.local/share/roster/homes`, and never reads their logins.
 - Claude login tokens come from `claude setup-token` and are kept in your Mac's Keychain. Roster hands them only to Claude Code.
 - Roster has no server, analytics or tracking.
-- It reads your sessions in `~/.claude` and in those folders, and keeps account names, usage percentages and session IDs in `~/.local/share/roster`.
+- It reads your sessions in `~/.claude` and in those folders, and keeps account names, usage percentages, and session IDs, titles and folders in `~/.local/share/roster`.
 - **Check Now** sends one tiny message with that account, because limits only arrive with a reply. It never runs by itself, except when you switch without restarting and that account's limits aren't known yet.
 
 ## Before you use it
@@ -66,6 +66,7 @@ Only add accounts that belong to you. You are responsible for following [Anthrop
 - The app is not notarized by Apple. The install command works as is, but if you download the zip in a browser, macOS will block it the first time.
 - Switching accounts restarts Claude Code, which stops background tasks. **Switch without restarting** uses Claude Code's own `/login` instead.
 - It relies on files Claude Code keeps on your Mac, so a Claude Code update could break parts of it. Last tested with 2.1.358. The same goes for the other tools.
+- If you set your own Claude Code status line, Roster keeps it. Usage then updates only when you click **Check Now**, and account labels do not follow `/login`.
 - Custom `CLAUDE_CONFIG_DIR` folders are not supported.
 - Codex keeps its own small background service running after you close a session.
 
