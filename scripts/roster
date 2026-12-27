@@ -1,0 +1,403 @@
+#!/usr/bin/python3 -I
+"""Open the same Claude Code sessions as different accounts.
+
+Sessions stay in ~/.claude. Each account's token is kept in the macOS Keychain.
+  roster                         pick an account, then a session
+  roster          add NAME       save an account
+  roster          remove NAME    forget an account
+  roster          list           show accounts
+  roster          sessions       show sessions
+  roster          usage [NAME]   show saved limits; with NAME, check now (sends one tiny message)
+"""
+import fcntl, getpass, glob, json, os, pty, re, shlex, signal, subprocess, sys, time
+HOME = os.path.expanduser("~")
+SUPPORT = HOME + "/Library/Application Support/Claude"
+NAMES = HOME + "/.local/share/roster/accounts.json"  # names only
+SERVICE = "roster"
+USAGE = HOME + "/.local/share/roster/usage"  # percentages and times only
+
+def cli():
+    """The user's own Claude Code: a normal install, or the copy inside the Claude app."""
+    for p in ("/.local/bin/claude", "/.claude/local/claude"):
+        if os.access(HOME + p, os.X_OK): return HOME + p
+    for p in ("/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        if os.access(p, os.X_OK): return p
+    hits = []
+    for pat in ("claude-code/*/*", "claude-code-fixed/*"):
+        hits += glob.glob(f"{SUPPORT}/{pat}/claude.app/Contents/MacOS/claude")
+    hits = [h for h in hits if os.access(h, os.X_OK)]
+    if not hits:
+        sys.exit("Claude Code was not found. Install it from https://claude.com/claude-code, then retry.")
+    return max(hits, key=os.path.getmtime)
+
+def names():
+    try:
+        with open(NAMES) as f: return json.load(f)
+    except FileNotFoundError:
+        return []
+
+def save(items):
+    os.makedirs(os.path.dirname(NAMES), mode=0o700, exist_ok=True)
+    with open(NAMES, "w") as f: json.dump(items, f)
+
+def clean_env():
+    # Drop inherited credentials so the chosen account is the one used.
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("CLAUDE", "ANTHROPIC_"))}
+
+def add(name):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        sys.exit("Use letters, numbers, - or _ for the name.")
+    print(f"\nYour browser will open. Approve the account you want to save as '{name}'.")
+    print("Wrong account there? Open the printed link in a private window instead.\n")
+    ok, token = capture([cli(), "setup-token"])
+    if not ok: sys.exit("Sign-in did not finish; nothing was saved.")
+    store(name, token or getpass.getpass("\nPaste the token shown above (hidden), then Return: "))
+
+def capture(argv):
+    """Run sign-in, pick up the token it prints, and keep the token off the screen."""
+    seen = bytearray()
+    def read(fd):
+        data = os.read(fd, 4096)
+        if not data: raise OSError  # Sign-in ended; Python 3.9 would otherwise keep waiting.
+        seen.extend(data)
+        # A NUL prints nothing; an empty result would mean end of output.
+        return b"\0" if b"sk-ant-oat" in seen else data
+    old = dict(os.environ)
+    os.environ.clear(); os.environ.update(clean_env()); os.chdir(HOME)
+    try:
+        # Wide, so the token is printed on one line.
+        status = pty.spawn(["/bin/sh", "-c", 'stty cols 500 rows 50; exec "$0" "$@"'] + argv, read)
+    finally:
+        os.environ.clear(); os.environ.update(old)
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", " ", seen.decode("utf-8", "replace"))
+    hits = re.findall(r"sk-ant-oat[A-Za-z0-9_-]{70,}", text)
+    print()
+    return status == 0, hits[-1] if hits else None
+
+def store(name, token):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        sys.exit("Use letters, numbers, - or _ for the name.")
+    token = re.sub(r"\s", "", token)
+    if not re.fullmatch(r"sk-ant-oat[A-Za-z0-9_-]{70,}", token):
+        sys.exit("That token looks incomplete; nothing was saved. Copy all of it and retry.")
+    # Sent on stdin so the token never appears in the process list.
+    cmd = f'add-generic-password -U -s {SERVICE} -a {name} -w "{token}"\n'
+    subprocess.run(["/usr/bin/security", "-i"], input=cmd, text=True, capture_output=True)
+    if get(name) != token:
+        sys.exit("The Keychain did not save the token.")
+    save(sorted(set(names()) | {name}))
+    forget_usage(name)  # The name may now be a different account.
+    print(f"Saved '{name}'.")
+
+def get(name):
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", SERVICE, "-a", name, "-w"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def remove(name):
+    if name not in names(): sys.exit(f"No account named '{name}'.")
+    subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", SERVICE, "-a", name], capture_output=True)
+    save([n for n in names() if n != name])
+    forget_usage(name)
+    print(f"Removed '{name}'. Sessions were not touched.")
+
+def ends(path, size=262144):
+    """The first and last parts of a transcript; they can be very large."""
+    with open(path, "rb") as f:
+        head = f.read(65536)
+        f.seek(max(0, os.path.getsize(path) - size))
+        tail = f.read()
+    def parse(raw):
+        out = []
+        for line in raw.split(b"\n"):
+            try: d = json.loads(line)
+            except ValueError: continue  # Cut off at the edge of the part.
+            if isinstance(d, dict): out.append(d)
+        return out
+    return parse(head), parse(tail)
+
+def transcripts():
+    return {os.path.basename(p)[:-6]: p for p in glob.glob(HOME + "/.claude/projects/*/*.jsonl")}
+
+def said(d):
+    c = (d.get("message") or {}).get("content")
+    if isinstance(c, list): c = " ".join(b.get("text", "") for b in c if isinstance(b, dict))
+    return c if isinstance(c, str) else ""
+
+def terminal_session(sid, path):
+    """A session started in Terminal, which the Claude app does not list."""
+    head, tail = ends(path)
+    if next((d["entrypoint"] for d in head + tail if d.get("entrypoint")), None) != "cli": return None
+    folder = os.path.basename(os.path.dirname(path))
+    cwds = [d["cwd"] for d in head + tail if d.get("cwd")]
+    cwd = next((c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == folder), cwds[0] if cwds else "")
+    if not os.path.isdir(cwd): return None
+    title = None
+    for d in reversed(tail):
+        title = d.get("customTitle") or d.get("aiTitle")
+        if title: break
+    if not title:
+        title = next((t for t in (said(d).strip() for d in head if d.get("type") == "user" and not d.get("isMeta"))
+                      if t and not t.startswith("<")), "Untitled")
+    return (os.path.getmtime(path) * 1000, " ".join(title.split())[:120], cwd, sid)
+
+def sessions():
+    have, known, out = transcripts(), set(), {}
+    for p in glob.glob(SUPPORT + "/claude-code-sessions/*/*/local_*.json"):
+        try:
+            with open(p) as f: m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        sid = m.get("cliSessionId")
+        known.add(sid)
+        if sid in have and not m.get("isArchived") and os.path.isdir(m.get("cwd") or ""):
+            when = max(m.get("lastActivityAt") or 0, os.path.getmtime(have[sid]) * 1000)
+            out[sid] = (when, m.get("title") or "Untitled", m["cwd"], sid)
+    for sid, path in have.items():
+        if sid in known: continue
+        try: s = terminal_session(sid, path)
+        except OSError: continue
+        if s: out[sid] = s
+    return sorted(out.values(), reverse=True)
+
+def running():
+    """Claude Code sessions open right now, from the record each one keeps."""
+    found = {}
+    for p in glob.glob(HOME + "/.claude/sessions/*.json"):
+        try:
+            with open(p) as f: d = json.load(f)
+            found[int(d["pid"])] = d
+        except (OSError, ValueError, KeyError, TypeError): continue
+    if not found: return []
+    ps = subprocess.run(["/bin/ps", "-ww", "-o", "pid=,lstart=,args=", "-p", ",".join(map(str, found))],
+                        env={"LC_ALL": "C", "TZ": "UTC"}, capture_output=True, text=True).stdout
+    have, out = transcripts(), []
+    for line in ps.splitlines():
+        w = line.split(None, 6)
+        if len(w) < 7: continue
+        d = found.get(int(w[0]))
+        # A reused process number would have a different start time.
+        if not d or " ".join(w[1:6]) != " ".join(str(d.get("procStart")).split()): continue
+        who = re.search(r"roster'? statusline ([A-Za-z0-9_-]+)(?: (\d+))?", w[6])
+        sid = d.get("sessionId")
+        account = who and (noted_account(who.group(2) or sid) or who.group(1))
+        out.append({"pid": int(w[0]), "id": sid, "status": d.get("status") or "idle", "cwd": d.get("cwd") or HOME,
+                    "title": d.get("name") or "New session", "account": account,
+                    "inClaudeApp": d.get("entrypoint") != "cli", "saved": sid in have,
+                    "limited": sid in have and hit_limit(have[sid])})
+    return out
+
+def hit_limit(path):
+    """True when the latest reply is the usage limit message."""
+    try: tail = ends(path)[1]
+    except OSError: return False
+    for d in reversed(tail):
+        if d.get("type") in ("user", "assistant") and not d.get("isSidechain"):
+            return bool(d.get("isApiErrorMessage")) and d.get("error") == "rate_limit"
+    return False
+
+def stop(sid):
+    """Ask a session to finish. Everything said so far is already saved."""
+    mine = [p for p in running() if p["id"] == sid]
+    if any(p["inClaudeApp"] for p in mine): sys.exit("This session is open in the Claude app. Close it there first.")
+    for p in mine: os.kill(p["pid"], signal.SIGTERM)
+    end = time.time() + 15
+    while time.time() < end:
+        if not any(p["id"] == sid for p in running()): return
+        time.sleep(0.2)
+    sys.exit("The session did not close. Close it in Terminal, then try again.")
+
+def pick(title, options):
+    print(f"\n{title}")
+    for i, o in enumerate(options, 1): print(f"  {i:>2}  {o}")
+    while True:
+        a = input("Number (q to quit): ").strip()
+        if a == "q": sys.exit(0)
+        if a.isdigit() and 1 <= int(a) <= len(options): return int(a) - 1
+
+def label(s):
+    when = time.strftime("%b %d %H:%M", time.localtime(s[0] / 1000))
+    return f"{when}  {re.sub(r'[^ -~]', '', s[1])[:60]}"
+
+def forget_usage(name):
+    try: os.remove(f"{USAGE}/{name}.json")
+    except FileNotFoundError: pass
+
+def read_usage(name):
+    try:
+        with open(f"{USAGE}/{name}.json") as f: return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def record(name, windows, sid=None, exact=False):
+    """Save limits. windows: {"five_hour"|"seven_day": (percent, reset time)}."""
+    os.makedirs(USAGE, exist_ok=True)
+    with open(USAGE + "/.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        d, now = read_usage(name), time.time()
+        if exact: d["checked"] = now
+        for key, (pct, resets) in windows.items():
+            old = d.get(key)
+            # Idle sessions repeat old numbers, so only a direct check may lower one.
+            if exact or not old or resets > old["resets"] + 60 or (
+                    abs(resets - old["resets"]) <= 60 and pct > old["percent"]):
+                d[key] = {"percent": pct, "resets": resets}
+                d["checked"] = now
+        if sid: d.setdefault("sessions", {})[sid] = now
+        tmp = f"{USAGE}/.{name}.tmp"
+        with open(tmp, "w") as f: json.dump(d, f)
+        os.replace(tmp, f"{USAGE}/{name}.json")
+
+def signed_in_as(name, windows):
+    """The account a session really uses, which /login can change while it runs.
+
+    Each account's weekly limit resets at its own time, so that time identifies it."""
+    if "seven_day" not in windows: return None
+    resets, now = windows["seven_day"][1], time.time()
+    known = {n: read_usage(n).get("seven_day", {}).get("resets", 0) for n in names()}
+    match = [n for n, t in known.items() if t > now and abs(t - resets) <= 60]
+    if name in match: return name
+    return match[0] if len(match) == 1 else None
+
+def who_file(key): return f"{USAGE}/session-{key}"
+
+def note_account(key, name, actual):
+    if actual == name:
+        try: os.remove(who_file(key))
+        except FileNotFoundError: pass
+    else:
+        os.makedirs(USAGE, exist_ok=True)
+        with open(who_file(key) + ".tmp", "w") as f: f.write(actual)
+        os.replace(who_file(key) + ".tmp", who_file(key))
+
+def noted_account(key):
+    try:
+        with open(who_file(key)) as f: n = f.read().strip()
+    except OSError: return None
+    return n if n in names() else None
+
+def statusline(name, key=None):
+    """Claude Code runs this inside each session; it uses none of the limit."""
+    d = json.load(sys.stdin)
+    lim = d.get("rate_limits") or {}
+    w = {k: (lim[k]["used_percentage"], lim[k]["resets_at"]) for k in ("five_hour", "seven_day")
+         if (lim.get(k) or {}).get("used_percentage") is not None and lim[k].get("resets_at")}
+    key = key or d.get("session_id")
+    if key and re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
+        actual = signed_in_as(name, w)
+        if actual: note_account(key, name, actual)
+        name = actual or noted_account(key) or name
+    if name in names(): record(name, w, d.get("session_id"))
+    short = {"five_hour": "5h", "seven_day": "week"}
+    print("  ".join([name] + [f"{short[k]} {v[0]:.0f}%" for k, v in w.items()]))
+
+def check(name):
+    """Limits only arrive with a reply, so send the smallest useful message."""
+    if name not in names(): sys.exit(f"No account named '{name}'.")
+    token = get(name)
+    if not token: sys.exit(f"No saved token for '{name}'. Add the account again.")
+    env = clean_env(); env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    try:
+        r = subprocess.run([cli(), "-p", "Reply with: ok", "--model", "haiku", "--output-format", "stream-json",
+                            "--verbose", "--tools", "", "--system-prompt", "Reply briefly.",
+                            "--no-session-persistence", "--strict-mcp-config"],
+                           env=env, cwd=HOME, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"Checking '{name}' took too long. Try again.")
+    w, problem = {}, ""
+    for line in r.stdout.splitlines():
+        try: d = json.loads(line)
+        except ValueError: continue
+        if d.get("type") == "rate_limit_event":
+            for k, v in (d["rate_limit_info"].get("unifiedWindows") or {}).items():
+                if k in ("five_hour", "seven_day") and v.get("utilization") is not None and v.get("resetsAt"):
+                    w[k] = (v["utilization"] * 100, v["resetsAt"])
+        elif d.get("type") == "result" and d.get("is_error"): problem = str(d.get("result") or "")
+    if not w: sys.exit(f"Could not check '{name}'. {problem[:200] or 'Claude did not report any limits.'}")
+    record(name, w, exact=True)
+
+def usage_for(name):
+    d = read_usage(name)
+    seen = d.pop("sessions", {})
+    week = time.time() - 7 * 86400
+    d["recent"] = sum(t > week for t in seen.values())
+    if seen: d["lastUsed"] = max(seen.values())
+    return d
+
+def show_usage():
+    for n in names():
+        d, parts = usage_for(n), []
+        for k, title in (("five_hour", "5-hour"), ("seven_day", "weekly")):
+            if k in d:
+                w = d[k]
+                parts.append(f"{title} {w['percent']:.0f}% (resets {time.strftime('%b %d %H:%M', time.localtime(w['resets']))})"
+                             if w["resets"] > time.time() else f"{title} has reset")
+        print(f"{n}: " + (", ".join(parts) or "not checked yet"))
+
+def with_statusline(name):
+    try:
+        with open(HOME + "/.claude/settings.json") as f:
+            if "statusLine" in json.load(f): return []  # Keep the user's own.
+    except (OSError, ValueError): pass
+    return ["--settings", json.dumps({"statusLine": {
+        "type": "command", "command": f"{shlex.quote(os.path.abspath(__file__))} statusline {name} {os.getpid()}"}})]
+
+def launch(name, cwd, args):
+    token = get(name)
+    if not token: sys.exit(f"No saved token for '{name}'. Add the account again.")
+    env = clean_env()
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    os.chdir(cwd)
+    note_account(str(os.getpid()), name, name)  # Claude keeps this process number.
+    for p in glob.glob(who_file("*")):  # Tidy up after sessions that have ended.
+        if os.path.getmtime(p) < time.time() - 30 * 86400: os.remove(p)
+    exe = cli()
+    os.execve(exe, [exe] + with_statusline(name) + args, env)
+
+def resume(name, sid, prompt=None):
+    if any(p["id"] == sid and not p["inClaudeApp"] for p in running()):
+        sys.exit("That session is already open. Close it there first.")
+    for s in sessions():
+        if s[3] == sid: launch(name, s[2], ["--resume", sid] + ([prompt] if prompt else []))
+    sys.exit("That session is no longer available.")
+
+def main():
+    while True:
+        ns = names()
+        i = pick("Account", ns + ["+ Add account"])
+        if i < len(ns): break
+        add(input("Short name (e.g. personal, work): ").strip())
+    name = ns[i]
+    ss = sessions()
+    j = pick(f"Session (as {name})", ["New session", "Browse all of Claude Code's sessions"] + [label(s) for s in ss])
+    cwd, args = HOME, []
+    if j == 1: args = ["--resume"]
+    elif j > 1:
+        cwd, args = ss[j - 2][2], ["--resume", ss[j - 2][3]]
+        print("\nClose this session in the Claude app first if it is still working there.")
+    launch(name, cwd, args)
+
+if __name__ == "__main__":
+    try:
+        a = sys.argv[1:]
+        if not a: main()
+        elif a[0] == "add" and len(a) == 2: add(a[1])
+        elif a[0] == "remove" and len(a) == 2: remove(a[1])
+        elif a[0] == "store" and len(a) == 2: store(a[1], sys.stdin.read())  # token on stdin
+        elif a[0] == "resume" and len(a) in (3, 4): resume(*a[1:])
+        elif a[0] == "stop" and len(a) == 2: stop(a[1])
+        elif a == ["live"]: print(json.dumps({"running": running(), "usage": {n: usage_for(n) for n in names()}}))
+        elif a[0] == "new" and len(a) == 3: launch(a[1], a[2], [])
+        elif a == ["json"]:
+            print(json.dumps({"accounts": names(), "usage": {n: usage_for(n) for n in names()}, "running": running(), "sessions": [
+                {"id": s[3], "title": s[1], "cwd": s[2], "updated": s[0] / 1000} for s in sessions()]}))
+        elif a[0] == "statusline" and len(a) in (2, 3): statusline(*a[1:])
+        elif a == ["usage"]: show_usage()
+        elif a[0] == "usage" and len(a) == 2: check(a[1]); show_usage()
+        elif a == ["list"]: print("\n".join(names()) or "No accounts yet.")
+        elif a == ["sessions"]: print("\n".join(label(s) for s in sessions()))
+        else: print(__doc__)
+    except (KeyboardInterrupt, EOFError):
+        print()
