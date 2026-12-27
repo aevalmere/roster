@@ -1,107 +1,11 @@
 import SwiftUI
 import AppKit
 
-struct LimitView: View {
-    let title: String
-    let limit: Limit?
-    private var active: Limit? { limit.flatMap { $0.expired ? nil : $0 } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.subheadline.weight(.medium))
-                Spacer()
-                Text(active.map { "\(Int($0.percent.rounded()))% used" } ?? "—")
-                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            ProgressView(value: min(active?.percent ?? 0, 100), total: 100).tint(active?.tint ?? .accentColor)
-            Group {
-                if let active { Text("Resets \(active.resetDate, format: .dateTime.weekday(.abbreviated).hour().minute())") }
-                else { Text(limit == nil ? "Not checked yet" : "Has reset since the last check") }
-            }
-            .font(.caption).foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct UsageView: View {
-    var canCheck = true
-    let usage: Usage?
-    let checking: Bool
-    let check: () -> Void
-
-    private var activity: String {
-        guard let usage, usage.recent > 0 else { return "No sessions recorded yet" }
-        return "\(usage.recent) session\(usage.recent == 1 ? "" : "s") used in the past 7 days"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 28) {
-                LimitView(title: "5-hour limit", limit: usage?.five_hour)
-                LimitView(title: "Weekly limit", limit: usage?.seven_day)
-            }
-            HStack(spacing: 6) {
-                Text(activity)
-                if let t = usage?.checked {
-                    Text("·")
-                    Text("Limits updated \(Date(timeIntervalSince1970: t), format: .relative(presentation: .named))")
-                }
-                Spacer()
-                if checking { ProgressView().controlSize(.small) }
-                if canCheck { Button("Check Now", action: check).controlSize(.small).disabled(checking)
-                    .help("Sends one tiny message. It uses a little of this account’s limit and can start its 5-hour window.") }
-            }
-            .font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 20).padding(.vertical, 14)
-    }
-}
-
-struct Percent: View {
-    let usage: Usage?
-    var body: some View {
-        if let l = usage?.five_hour, !l.expired {
-            Text("\(Int(l.percent.rounded()))%").font(.caption.monospacedDigit())
-                .foregroundStyle(l.percent >= 90 ? Color.red : Color.secondary)
-                .help("5-hour limit used").accessibilityLabel("\(Int(l.percent.rounded())) percent of 5-hour limit used")
-        }
-    }
-}
-
-struct TabRow: View {
-    @ObservedObject var tab: Tab
-    let close: () -> Void
-    @State private var hovering = false
-    var body: some View {
-        HStack(spacing: 8) {
-            Group {
-                switch tab.phase {
-                case .switching: ProgressView().controlSize(.mini)
-                case .ended, .paused: Image(systemName: "circle").foregroundStyle(.secondary)
-                case .running:
-                    if tab.limited { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red) }
-                    else if tab.status == "busy" { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: "circle.fill").foregroundStyle(tab.status == "idle" ? Color.green : Color.orange) }
-                }
-            }
-            .font(.system(size: 9)).frame(width: 14)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(tab.title).lineLimit(1)
-                Text(tab.queued.map { "\(tab.account) → \($0)" } ?? tab.account + (tab.tool.map { " · \($0.title)" } ?? "")).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-            Button(action: close) { Image(systemName: "xmark").font(.caption) }
-                .buttonStyle(.borderless).opacity(hovering ? 1 : 0).accessibilityLabel("Close \(tab.title)")
-        }
-        .onHover { hovering = $0 }
-    }
-}
-
 struct TerminalPane: View {
-    @ObservedObject var tab: Tab
-    @ObservedObject var model: Model
+    let tab: Tab
+    let model: Model
+    /// Set when this is one of several panes.
+    var pane: Pane?
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var asking: String?
@@ -109,8 +13,9 @@ struct TerminalPane: View {
 
     private func short(_ name: String) -> String {
         guard let l = model.usage[name]?.five_hour, !l.expired else { return name }
-        return "\(name) (\(Int(l.percent.rounded()))% used)"
+        return "\(name) (\(l.text) used)"
     }
+    private var focused: Bool { pane == nil || model.focus == pane?.id }
     private func change(_ name: String) { Task { await model.change(tab, to: name) } }
     private func changeLive(_ name: String) { Task { await model.changeLive(tab, to: name) } }
     /// Switching restarts Claude, so ask first when that would cut off work.
@@ -123,15 +28,15 @@ struct TerminalPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if tab.kind == .session {
+            if tab.kind == .session || pane != nil {
                 HStack(spacing: 10) {
-                    Text(shortFolder(tab.cwd)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    if pane != nil {
+                        StatusDot(tab: tab)
+                        Text(tab.title).font(.caption.weight(.medium)).lineLimit(1).help(shortFolder(tab.cwd))
+                    } else { Text(shortFolder(tab.cwd)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
                     Spacer()
-                    if let u = model.usage[tab.account] {
-                        if let l = u.five_hour, !l.expired { meter("5h", l) }
-                        if let l = u.seven_day, !l.expired { meter("Week", l) }
-                    }
-                    if let tool = tab.tool {
+                    if tab.kind == .session { ViewThatFits(in: .horizontal) { UsageStrip(usage: model.usage[tab.account]); Color.clear.frame(width: 0, height: 0) }.layoutPriority(-1) }
+                    if tab.kind != .session { EmptyView() } else if let tool = tab.tool {
                         Label("\(tab.account) · \(tool.title)", systemImage: "person.crop.circle").font(.caption)
                     } else { Menu {
                         Section("Switch to") {
@@ -145,8 +50,12 @@ struct TerminalPane: View {
                         .fixedSize().controlSize(.small).disabled(others.isEmpty || tab.phase == .switching)
                         .help("Switch this session to another account")
                     }
+                    if let pane {
+                        Button { model.closePane(pane) } label: { Image(systemName: "xmark").font(.caption) }
+                            .buttonStyle(.borderless).help("Close this pane. The session stays open.").accessibilityLabel("Close pane")
+                    }
                 }
-                .padding(.horizontal, 12).padding(.vertical, 6).background(.bar)
+                .padding(.horizontal, 12).padding(.vertical, 6).background(Color(nsColor: .windowBackgroundColor))
                 Divider()
             }
             if model.isFull(tab) {
@@ -163,10 +72,10 @@ struct TerminalPane: View {
                 notice("Follow the sign-in steps below and approve \(n) in your browser. The account shown here updates after Claude’s next reply.",
                        "person.badge.key", "Dismiss") { tab.signingIn = nil }
             }
-            TerminalHost(view: tab.view)
+            TerminalHost(view: tab.view, focused: focused)
                 .padding(.leading, 8).padding(.top, 6)
                 .background(Color(nsColor: ClaudeTerminal.background(dark: scheme == .dark)))
-                .overlay { if tab.phase == .switching { ProgressView("Switching account…").padding(24).background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
+                .overlay { if tab.phase == .switching { ProgressView("Switching account…").padding(24).background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 8)) } }
             if tab.phase == .paused {
                 notice("This session was open last time.", "clock.arrow.circlepath", "Close", close) {
                     Button("Reopen as \(tab.account)") { Task { await model.reopen(tab) } }.buttonStyle(.borderedProminent)
@@ -181,9 +90,10 @@ struct TerminalPane: View {
                     else { Button("Reopen") { Task { await model.reopen(tab) } } }
                     Button("Close", action: close)
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8).background(.bar)
+                .padding(.horizontal, 12).padding(.vertical, 8).background(Color(nsColor: .windowBackgroundColor))
             }
         }
+        .overlay(alignment: .top) { if pane != nil && focused { Rectangle().fill(Color.accentColor).frame(height: 2) } }
         .confirmationDialog("Claude is still working", isPresented: .init(
             get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { n in
             Button("Switch When Finished") { tab.queued = n }
@@ -200,81 +110,84 @@ struct TerminalPane: View {
             Button(button, action: action)
             more()
         }
-        .padding(.horizontal, 12).padding(.vertical, 8).background(.bar)
-    }
-    private func meter(_ name: String, _ l: Limit) -> some View {
-        Text("\(name) \(Int(l.percent.rounded()))%").font(.caption.monospacedDigit())
-            .foregroundStyle(l.percent >= 90 ? Color.red : Color.secondary)
-            .help("Resets \(l.resetDate.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
+        .padding(.horizontal, 12).padding(.vertical, 8).background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
 struct ContentView: View {
-    @ObservedObject var model: Model
-    @State private var search = ""
-    @State private var selection: String?
+    @Bindable var model: Model
     @State private var adding = false
     @State private var removing: String?
     @State private var bringing: Session?
+    @State private var typed = ""
 
-    private var shown: [Session] {
-        search.isEmpty ? model.listed : model.listed.filter {
-            $0.title.localizedCaseInsensitiveContains(search) || $0.folder.localizedCaseInsensitiveContains(search)
+    private func requestOpen(_ s: Session, _ name: String? = nil) {
+        if model.openTab(s.id) == nil, let r = model.process(s.id), !r.inClaudeApp, r.status == "busy" { bringing = s }
+        else { Task { await model.open(s, as: name) } }
+    }
+    private var title: String {
+        switch model.place {
+        case .tab: model.tab?.title ?? ""
+        case .account(let a): a
+        case .pinned: "Pinned"
+        case .archived: "Archived"
+        case .folder(let id): model.library.folders.first { $0.id == id }?.name ?? "Folder"
+        case .category(let id): model.library.categories.first { $0.id == id }?.name ?? "Category"
+        default: "Overview"
         }
     }
-    private func requestOpen(_ s: Session) {
-        if model.openTab(s.id) == nil, let r = model.process(s.id), !r.inClaudeApp, r.status == "busy" { bringing = s }
-        else { Task { await model.open(s) } }
-    }
 
-    var body: some View {
+    var body: some View { withDialogs(withNaming(window)) }
+
+    private var window: some View {
         NavigationSplitView {
-            List(selection: $model.place) {
-                Section("Accounts") {
-                    ForEach(model.accounts, id: \.self) { name in
-                        HStack {
-                            Label {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(name)
-                                    if let t = model.tool(name) { Text(t.title).font(.caption).foregroundStyle(.secondary) }
-                                }
-                            } icon: { Image(systemName: "person.crop.circle") }
-                            Spacer(); Percent(usage: model.usage[name])
-                        }
-                            .tag(Place.account(name))
-                            .contextMenu { Button("Remove…", role: .destructive) { removing = name } }
-                    }
-                }
-                if !model.tabs.isEmpty {
-                    Section("Open") {
-                        ForEach(model.tabs) { t in TabRow(tab: t) { model.requestClose(t) }.tag(Place.tab(t.id)) }
-                    }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                Button { adding = true } label: {
-                    Label("Add Account", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.borderless).padding(12)
-            }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 320)
+            Sidebar(model: model, adding: $adding, removing: $removing).navigationSplitViewColumnWidth(min: 200, ideal: 270, max: 380)
         } detail: {
             Group {
-                if let t = model.tab {
-                    TerminalPane(tab: t, model: model) { model.requestClose(t) }.id(t.id)
-                        .navigationTitle(t.title).navigationSubtitle("")
-                } else {
-                    home.navigationTitle(model.account ?? "Roster")
-                        .navigationSubtitle(model.account == nil ? "" : "\(model.listed.count) \(model.tool(model.account) == nil ? "shared " : "")sessions")
+                if model.tab != nil { SplitArea(model: model) }
+                else if !model.loaded { ProgressView() }
+                else if model.accounts.isEmpty {
+                    ContentUnavailableView {
+                        Label("Add your first account", systemImage: "person.crop.circle.badge.plus")
+                    } description: { Text("Then open any of your \(model.sessions.count) sessions with it.") } actions: {
+                        Button("Add Account") { adding = true }.buttonStyle(.borderedProminent).controlSize(.large)
+                    }
                 }
+                else if model.place == .overview || model.place == nil { Overview(model: model) { requestOpen($0) } }
+                else { SessionList(model: model, open: requestOpen).id(model.place) }
             }
+            .navigationTitle(title)
             .toolbar {
-                Button { model.newSession() } label: { Label("New Session", systemImage: "square.and.pencil") }
+                if model.tab != nil {
+                    Menu {
+                        Button("Add Pane") { model.split() }.disabled(model.panes.count >= Model.maxPanes)
+                        Picker("Arrangement", selection: $model.arrangement) {
+                            ForEach(Arrangement.allCases) { Label($0.rawValue, systemImage: $0.icon).tag($0) }
+                        }
+                        .pickerStyle(.inline)
+                    } label: { Label("Split View", systemImage: model.arrangement.icon) } primaryAction: { model.split() }
+                        .help("Show another session beside this one")
+                }
+                Menu {
+                    ForEach(model.accounts, id: \.self) { a in Button("As \(a)…") { model.newSession(as: a) } }
+                } label: { Label("New Session", systemImage: "square.and.pencil") } primaryAction: { model.newSession() }
                     .disabled(model.account == nil).help("Start a new session as \(model.account ?? "")")
             }
         }
         .frame(minWidth: 760, minHeight: 480)
-        .sheet(isPresented: $adding) { AddAccount(model: model) }
+    }
+    private func withNaming(_ v: some View) -> some View {
+        v.onChange(of: model.naming) { if let n = model.naming { typed = model.currentName(n) } }
+        .alert(model.naming?.title ?? "", isPresented: .init(get: { model.naming != nil }, set: { if !$0 { model.naming = nil } }), presenting: model.naming) { n in
+            TextField("Name", text: $typed)
+            Button("Save") { model.finish(n, as: typed) }
+            Button("Cancel", role: .cancel) {}
+        } message: { n in
+            if case .session = n { Text("The name is only used in this app. Leave it empty to use the original title.") }
+        }
+    }
+    private func withDialogs(_ v: some View) -> some View {
+        v.sheet(isPresented: $adding) { AddAccount(model: model) }
         .onChange(of: model.addingAfterInstall) { if model.addingAfterInstall { model.addingAfterInstall = false; adding = true } }
         .confirmationDialog("Remove “\(removing ?? "")”?", isPresented: .init(
             get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { name in
@@ -298,49 +211,98 @@ struct ContentView: View {
             Button("OK") {}
         } message: { Text(model.error ?? "") }
     }
+}
 
-    @ViewBuilder private var home: some View {
-        if !model.loaded {
-            ProgressView()
-        } else if model.accounts.isEmpty {
-            ContentUnavailableView {
-                Label("Add your first account", systemImage: "person.crop.circle.badge.plus")
-            } description: { Text("Then open any of your \(model.sessions.count) sessions with it.") } actions: {
-                Button("Add Account") { adding = true }.buttonStyle(.borderedProminent).controlSize(.large)
-            }
-        } else {
-            VStack(spacing: 0) {
-                if let name = model.account, let t = model.tool(name), !t.usage {
+/// The sessions of an account, folder or category.
+struct SessionList: View {
+    let model: Model
+    let open: (Session, String?) -> Void
+    @State private var search = ""
+    @State private var selection: Set<String> = []
+    @AppStorage("grouped") private var grouped = false
+
+    var body: some View {
+        let everything = model.sessions(in: model.place)
+        let shown = search.isEmpty ? everything : everything.filter {
+            $0.title.localizedCaseInsensitiveContains(search) || $0.folder.localizedCaseInsensitiveContains(search)
+        }
+        VStack(spacing: 0) {
+            if case .account(let name) = model.place {
+                if let t = model.tool(name), !t.usage {
                     Text("\(t.title) doesn’t share its limits with other apps." + (t.id == "antigravity" || t.id == "freebuff" ? " Use New Session to start, or its own history to go back." : ""))
                         .font(.callout).foregroundStyle(.secondary).padding(14)
-                    Divider()
-                } else if let name = model.account {
-                    UsageView(canCheck: model.tool(name) == nil, usage: model.usage[name], checking: model.checking.contains(name)) { Task { await model.check(name) } }
-                    Divider()
-                }
-                List(shown, selection: $selection) { s in row(s) }
-                    .contextMenu(forSelectionType: String.self) { ids in
-                        if let s = shown.first(where: { ids.contains($0.id) }) {
-                            Button("Open") { requestOpen(s) }
-                            Button("Open in Terminal") { model.inTerminal(s) }.disabled(model.process(s.id) != nil)
-                        }
-                    } primaryAction: { ids in
-                        if let s = shown.first(where: { ids.contains($0.id) }) { requestOpen(s) }
-                    }
-                    .overlay { if shown.isEmpty { ContentUnavailableView(search.isEmpty ? "No sessions yet" : "No sessions found", systemImage: search.isEmpty ? "bubble.left" : "magnifyingglass") } }
-                    .searchable(text: $search, prompt: "Search sessions")
+                } else { UsageView(model: model, name: name) }
+                Divider()
+            }
+            List(selection: $selection) {
+                if grouped {
+                    let groups = Dictionary(grouping: shown, by: \.folder)
+                    ForEach(groups.keys.sorted { groups[$0]![0].updated > groups[$1]![0].updated }, id: \.self) { k in Section(k) { ForEach(groups[k]!) { row($0) } } }
+                } else if case .account = model.place, shown.contains(where: { model.library.pinned.contains($0.id) }) {
+                    Section("Pinned") { ForEach(shown.filter { model.library.pinned.contains($0.id) }) { row($0) } }
+                    Section("Recent") { ForEach(shown.filter { !model.library.pinned.contains($0.id) }) { row($0) } }
+                } else { ForEach(shown) { row($0) } }
+            }
+            .contextMenu(forSelectionType: String.self) { ids in menu(ids) } primaryAction: { ids in
+                if ids.count == 1, let s = model.session(ids.first) { open(s, nil) }
+            }
+            .overlay { if shown.isEmpty { empty } }
+            .searchable(text: $search, prompt: "Search sessions")
+        }
+        .navigationSubtitle("\(everything.count) session\(everything.count == 1 ? "" : "s")")
+        .toolbar { Toggle(isOn: $grouped) { Label("Group by Project", systemImage: "list.bullet.indent") }.help("Group sessions by the project folder they work in") }
+    }
+
+    @ViewBuilder private var empty: some View {
+        if !search.isEmpty { ContentUnavailableView("No sessions found", systemImage: "magnifyingglass") }
+        else {
+            switch model.place {
+            case .folder, .category, .pinned: ContentUnavailableView("Nothing here yet", systemImage: "tray", description: Text("Right-click any session to add it."))
+            case .archived: ContentUnavailableView("Nothing archived", systemImage: "archivebox")
+            default: ContentUnavailableView("No sessions yet", systemImage: "bubble.left")
             }
         }
     }
-
+    @ViewBuilder private func menu(_ ids: Set<String>) -> some View {
+        if ids.count == 1, let s = model.session(ids.first) {
+            Button("Open") { open(s, nil) }
+            if s.account == nil, model.openTab(s.id) == nil {
+                Menu("Open As") { ForEach(model.accounts.filter { model.tool($0) == nil }, id: \.self) { a in Button(a) { open(s, a) } } }
+            }
+            Button("Open in Terminal") { model.inTerminal(s) }.disabled(model.process(s.id) != nil)
+            Divider()
+        }
+        if !ids.isEmpty { OrganizeMenu(model: model, ids: ids) }
+    }
     private func row(_ s: Session) -> some View {
-        let r = model.process(s.id), here = model.openTab(s.id) != nil
-        return HStack(spacing: 12) {
+        SessionRow(session: s, running: model.process(s.id), here: model.openTab(s.id) != nil, moving: model.moving.contains(s.id),
+                   pinned: model.library.pinned.contains(s.id), categories: model.library.categories(of: s.id),
+                   open: { open(s, nil) }, menu: { AnyView(menu([s.id])) })
+    }
+}
+
+/// Only drawn again when something it shows has changed.
+struct SessionRow: View {
+    let session: Session
+    let running: Running?
+    let here, moving, pinned: Bool
+    let categories: [Library.Category]
+    let open: () -> Void
+    let menu: () -> AnyView
+
+    var body: some View {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(s.title).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(session.title).lineLimit(1)
+                    if pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.secondary).accessibilityLabel("Pinned") }
+                }
                 HStack(spacing: 6) {
-                    Text(s.folder).lineLimit(1).truncationMode(.middle)
-                    if let r {
+                    Text(session.folder).lineLimit(1).truncationMode(.middle)
+                    ForEach(categories) { c in
+                        HStack(spacing: 3) { Circle().fill(c.tint).frame(width: 6, height: 6); Text(c.name).lineLimit(1) }
+                    }
+                    if let r = running {
                         Text("·")
                         Text(here ? "Open here as \(r.account ?? "")" : r.inClaudeApp ? "Open in the Claude app"
                              : "Open in Terminal" + (r.account.map { " as \($0)" } ?? ""))
@@ -350,17 +312,19 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Text(s.date, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
-            if model.moving.contains(s.id) { ProgressView().controlSize(.small) }
-            Button(here ? "Show" : r.map { !$0.inClaudeApp } == true ? "Bring Here" : "Open") { requestOpen(s) }
-                .controlSize(.small).disabled(model.moving.contains(s.id)).accessibilityLabel("Open \(s.title)")
+            Text(session.date, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+            if moving { ProgressView().controlSize(.small) }
+            Button(here ? "Show" : running.map { !$0.inClaudeApp } == true ? "Bring Here" : "Open", action: open)
+                .controlSize(.small).disabled(moving).accessibilityLabel("Open \(session.title)")
+            Menu { menu() } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Options for \(session.title)")
         }
         .padding(.vertical, 5)
     }
 }
 
 struct AddAccount: View {
-    @ObservedObject var model: Model
+    let model: Model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var pick = ""

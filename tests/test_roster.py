@@ -47,6 +47,21 @@ class Usage(Base):
         roster.record("home", {"seven_day": (2, self.home)}, exact=True); self.assertEqual(self.percent("home"), 2)
 
 
+class Limits(Base):
+    WINDOWS = {"five_hour": {"utilization": 0.34, "resetsAt": 5}, "seven_day": {"utilization": 0.38, "resetsAt": 9}}
+    SCOPE = {"utilization": 0.5, "resets_at": 9}
+
+    def test_fable_is_found_either_way(self):
+        for scopes in ({"others": {roster.FABLE: self.SCOPE}}, {"claimed": {"usage_scope": roster.FABLE, **self.SCOPE}, "others": {}}):
+            got = roster.limits_in({"unifiedWindows": self.WINDOWS, "usageScopes": scopes})
+            self.assertEqual(got, {"five_hour": (34, 5), "seven_day": (38, 9), "fable": (50, 9)})
+
+    def test_other_or_missing_scopes_are_ignored(self):
+        for scopes in (None, {}, {"others": {"abc": self.SCOPE}}, {"claimed": {"usage_scope": "abc", **self.SCOPE}}):
+            self.assertNotIn("fable", roster.limits_in({"unifiedWindows": self.WINDOWS, "usageScopes": scopes}))
+        self.assertEqual(roster.limits_in({}), {})
+
+
 class WhichAccount(Base):
     def test_follows_login_and_back(self):
         self.assertEqual(self.line("home", "7", self.home), "home")

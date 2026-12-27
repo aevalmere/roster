@@ -46,7 +46,7 @@ final class ClaudeTerminal: LocalProcessTerminalView {
 }
 
 /// One open session. The account can change while the tab stays put.
-@MainActor final class Tab: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
+@MainActor @Observable final class Tab: NSObject, Identifiable, LocalProcessTerminalViewDelegate {
     enum Kind { case session, signIn, install }
     enum Phase: Equatable { case running, switching, paused, ended(Int32?) }
     nonisolated let id = UUID()
@@ -54,20 +54,22 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     let cwd: String
     /// Which tool this runs; nil for Claude Code.
     let tool: Tool?
-    var started = Date.now
-    @Published var account: String
-    @Published var title: String
-    @Published var sid: String?
-    @Published var status = "idle"
-    @Published var limited = false
+    @ObservationIgnored var started = Date.now
+    var account: String
+    var title: String
+    var sid: String?
+    var status = "idle"
+    var limited = false
     /// Switch to this account once Claude finishes its current step.
-    @Published var queued: String?
+    var queued: String?
     /// Waiting for a browser sign-in to this account, started with /login.
-    @Published var signingIn: String?
-    var busySince: Date?
-    @Published var phase: Phase = .running
-    @Published var view: ClaudeTerminal
-    var onEnd: ((Tab, Int32?) -> Void)?
+    var signingIn: String?
+    @ObservationIgnored var busySince: Date?
+    /// The folder this new session was started in.
+    @ObservationIgnored var folder: UUID?
+    var phase: Phase = .running
+    var view: ClaudeTerminal
+    @ObservationIgnored var onEnd: ((Tab, Int32?) -> Void)?
 
     init(kind: Kind = .session, account: String, title: String, sid: String?, cwd: String, tool: Tool? = nil) {
         self.kind = kind; self.account = account; self.title = title; self.sid = sid; self.cwd = cwd; self.tool = tool
@@ -124,17 +126,32 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     }
 }
 
+/// Shows a terminal, and gives it the keyboard when its pane becomes the one in use.
 struct TerminalHost: NSViewRepresentable {
     let view: ClaudeTerminal
-    func makeNSView(context: Context) -> NSView { NSView() }
-    func updateNSView(_ host: NSView, context: Context) {
-        guard view.superview !== host else { return }
-        host.subviews.forEach { $0.removeFromSuperview() }
-        view.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: host.leadingAnchor), view.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-            view.topAnchor.constraint(equalTo: host.topAnchor), view.bottomAnchor.constraint(equalTo: host.bottomAnchor)])
-        DispatchQueue.main.async { [weak view] in if let view { view.window?.makeFirstResponder(view) } }
+    var focused = true
+
+    /// Holds the terminal while it is on screen. A host that is going away must not take it back.
+    final class Host: NSView {
+        var terminal: ClaudeTerminal?
+        var focused = false
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); claim() }
+        func claim() {
+            guard let t = terminal, window != nil, t.superview !== self else { return }
+            subviews.forEach { $0.removeFromSuperview() }
+            t.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(t)
+            NSLayoutConstraint.activate([t.leadingAnchor.constraint(equalTo: leadingAnchor), t.trailingAnchor.constraint(equalTo: trailingAnchor),
+                                         t.topAnchor.constraint(equalTo: topAnchor), t.bottomAnchor.constraint(equalTo: bottomAnchor)])
+            if focused { takeKeyboard() }
+        }
+        func takeKeyboard() { DispatchQueue.main.async { [weak self] in if let self, focused, let t = terminal, t.superview === self { window?.makeFirstResponder(t) } } }
+    }
+    func makeNSView(context: Context) -> Host { Host() }
+    func updateNSView(_ host: Host, context: Context) {
+        let gained = focused && !host.focused
+        host.focused = focused
+        if host.terminal !== view { host.terminal = view; host.claim() }
+        if gained { host.takeKeyboard() }
     }
 }

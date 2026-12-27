@@ -4,7 +4,7 @@ A Mac app for managing your own AI coding accounts and sessions, such as work an
 
 > **Unofficial.** Roster is an independent project. It is not made by, affiliated with or endorsed by Anthropic, OpenAI, Google, GitHub or Freebuff. Their names are their trademarks.
 
-![Roster showing two accounts and three open sessions, with sample data](docs/screenshot.png)
+![The Roster overview: usage for three accounts, open sessions, folders and categories, with sample data](docs/screenshot.png)
 
 ## Install
 
@@ -28,11 +28,23 @@ You need:
 
 What you get:
 
-- Each tool in a full terminal inside the app, with several sessions open at once
-- Your past sessions in a list
-- Usage limits, for Claude and Codex
+- Each tool in a full terminal inside the app, with up to four sessions side by side
+- Usage next to every account name, for Claude and Codex: `S` is the 5-hour session limit, `W` the week, and `F` the week on Fable (Claude only)
+- An overview of usage, open sessions, pins and recent work
+- Folders, sections, categories, pins, your own session names and an archive
 - Notifications when Claude finishes or needs an answer
-- Your open sessions waiting for you after you quit
+- Your open sessions, and how they were split, waiting for you after you quit
+
+Right-click a session, or use its `…` button, to rename, pin, file, categorize or archive it. These are labels inside Roster. Your conversations are never moved or changed.
+
+| Shortcut | Does |
+|---|---|
+| `Command D` | Add a pane |
+| `Shift Command D` | Close the pane and keep its session open |
+| `Option Command ]` or `[` | Next or previous pane |
+| `Command L` | Overview |
+| `Command 1` to `9` | Go to an open session |
+| `Command W` | Close the session |
 
 ## What works with each tool
 
@@ -55,7 +67,7 @@ What you get:
 - Claude login tokens come from `claude setup-token` and are kept in your Mac's Keychain. Roster hands them only to Claude Code.
 - Roster has no server, analytics or tracking.
 - It reads your sessions in `~/.claude` and in those folders, and keeps account names, usage percentages, and session IDs, titles and folders in `~/.local/share/roster`.
-- **Check Now** sends one tiny message with that account, because limits only arrive with a reply. It never runs by itself, except when you switch without restarting and that account's limits aren't known yet.
+- **Check Now** and **Check All** send one tiny message per Claude account, because limits only arrive with a reply. They never run by themselves, except when you switch without restarting and that account's limits aren't known yet.
 
 ## Before you use it
 
@@ -67,6 +79,7 @@ Only add accounts that belong to you. You are responsible for following [Anthrop
 - Switching accounts restarts Claude Code, which stops background tasks. **Switch without restarting** uses Claude Code's own `/login` instead.
 - It relies on files Claude Code keeps on your Mac, so a Claude Code update could break parts of it. Last tested with 2.1.358. The same goes for the other tools.
 - If you set your own Claude Code status line, Roster keeps it. Usage then updates only when you click **Check Now**, and account labels do not follow `/login`.
+- The Fable number only updates with **Check Now**, because open sessions do not report it.
 - Custom `CLAUDE_CONFIG_DIR` folders are not supported.
 - Codex keeps its own small background service running after you close a session.
 
@@ -77,6 +90,8 @@ Remove your accounts in the app first, which deletes their saved tokens. Then qu
 ```bash
 rm -rf ~/Applications/Roster.app ~/.local/share/roster
 ```
+
+Your folders, names and other labels are in the app's settings. Delete those with `defaults delete io.github.aevalmere.roster`.
 
 ## Build it yourself
 

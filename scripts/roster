@@ -262,7 +262,7 @@ def read_usage(name):
         return {}
 
 def record(name, windows, sid=None, exact=False):
-    """Save limits. windows: {"five_hour"|"seven_day": (percent, reset time)}."""
+    """Save limits. windows: {"five_hour"|"seven_day"|"fable": (percent, reset time)}."""
     os.makedirs(USAGE, exist_ok=True)
     with open(USAGE + "/.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -323,6 +323,21 @@ def statusline(name, key=None):
     short = {"five_hour": "5h", "seven_day": "week"}
     print("  ".join([name] + [f"{short[k]} {v[0]:.0f}%" for k, v in w.items()]))
 
+# Claude names the weekly limit of its top model only by this ID, and only in reply to a direct check.
+FABLE = "264d05e766ec"
+
+def limits_in(info):
+    """The limits in one report: {"five_hour"|"seven_day"|"fable": (percent, reset time)}."""
+    out = {}
+    def note(key, w, resets):
+        if isinstance(w, dict) and w.get("utilization") is not None and w.get(resets):
+            out[key] = (w["utilization"] * 100, w[resets])
+    windows, scopes = info.get("unifiedWindows") or {}, info.get("usageScopes") or {}
+    for k in ("five_hour", "seven_day"): note(k, windows.get(k), "resetsAt")
+    claimed = scopes.get("claimed") or {}
+    note("fable", claimed if claimed.get("usage_scope") == FABLE else (scopes.get("others") or {}).get(FABLE), "resets_at")
+    return out
+
 def check(name):
     """Limits only arrive with a reply, so send the smallest useful message."""
     if name not in names(): sys.exit(f"No account named '{name}'.")
@@ -342,9 +357,7 @@ def check(name):
         try: d = json.loads(line)
         except ValueError: continue
         if d.get("type") == "rate_limit_event":
-            for k, v in (d["rate_limit_info"].get("unifiedWindows") or {}).items():
-                if k in ("five_hour", "seven_day") and v.get("utilization") is not None and v.get("resetsAt"):
-                    w[k] = (v["utilization"] * 100, v["resetsAt"])
+            w.update(limits_in(d.get("rate_limit_info") or {}))
         elif d.get("type") == "result" and d.get("is_error"): problem = str(d.get("result") or "")
     if not w: sys.exit(f"Could not check '{name}'. {problem[:200] or 'Claude did not report any limits.'}")
     record(name, w, exact=True)
@@ -360,7 +373,7 @@ def usage_for(name):
 def show_usage():
     for n in names():
         d, parts = usage_for(n), []
-        for k, title in (("five_hour", "5-hour"), ("seven_day", "weekly")):
+        for k, title in (("five_hour", "5-hour"), ("seven_day", "weekly"), ("fable", "Fable weekly")):
             if k in d:
                 w = d[k]
                 parts.append(f"{title} {w['percent']:.0f}% (resets {time.strftime('%b %d %H:%M', time.localtime(w['resets']))})"

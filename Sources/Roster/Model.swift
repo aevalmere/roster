@@ -3,7 +3,9 @@ import AppKit
 import UserNotifications
 
 struct Session: Codable, Identifiable, Hashable {
-    let id, title, cwd: String
+    let id: String
+    var title: String
+    let cwd: String
     let updated: Double
     var created: Double?
     /// Set for tools whose sessions belong to one account. Claude sessions are shared.
@@ -19,9 +21,10 @@ struct Limit: Codable, Hashable {
     var resetDate: Date { Date(timeIntervalSince1970: resets) }
     var expired: Bool { resetDate <= .now }
     var tint: Color { percent >= 90 ? .red : percent >= 70 ? .orange : .accentColor }
+    var text: String { "\(Int(percent.rounded()))%" }
 }
 struct Usage: Codable, Hashable {
-    var five_hour, seven_day: Limit?
+    var five_hour, seven_day, fable: Limit?
     var checked, lastUsed: Double?
     var recent: Int
 }
@@ -44,6 +47,7 @@ struct Failure: LocalizedError { let text: String; var errorDescription: String?
 
 enum Backend {
     static let home = NSHomeDirectory()
+    static let state = home + "/.local/share/roster"
     static let tool = Bundle.main.path(forResource: "roster", ofType: nil) ?? home + "/.local/bin/roster"
 
     @discardableResult static func run(_ args: [String]) throws -> Data {
@@ -97,55 +101,176 @@ enum Backend {
     }
 }
 
-struct SavedTab: Codable { let sid: String?; let account, title, cwd: String }
+struct SavedTab: Codable { let sid: String?; let account, title, cwd: String; var pane: Int? }
 
-enum Place: Hashable { case account(String), tab(UUID) }
+/// What the main area shows.
+enum Place: Hashable { case overview, pinned, archived, account(String), folder(UUID), category(UUID), tab(UUID) }
 
-@MainActor final class Model: ObservableObject {
+/// One part of the split view. It is empty until you pick a session for it.
+struct Pane: Identifiable, Hashable { let id = UUID(); var tab: UUID? }
+enum Arrangement: String, CaseIterable, Identifiable {
+    case columns = "Side by Side", rows = "Stacked", grid = "Grid"
+    var id: Self { self }
+    var icon: String { switch self { case .columns: "rectangle.split.2x1"; case .rows: "rectangle.split.1x2"; case .grid: "rectangle.split.2x2" } }
+}
+
+@MainActor @Observable final class Model {
     static let carryOn = "Continue from where you left off."
-    @Published var accounts: [String] = []
-    @Published var sessions: [Session] = []
-    @Published var usage: [String: Usage] = [:]
-    @Published var running: [Running] = []
-    @Published var tools: [Tool] = []
-    @Published var providers: [String: String] = [:]
-    @Published var checking: Set<String> = []
-    @Published var moving: Set<String> = []
-    @Published var tabs: [Tab] = []
-    @Published var error: String?
-    @Published var loaded = false
-    @AppStorage("account") var saved = ""
-    @Published var place: Place? { didSet { if case .account(let a) = place { account = a } } }
-    @Published var account: String? { didSet { if let account { saved = account } } }
-    @Published var closing: Tab?
-    @Published var addingAfterInstall = false
-    let notifier = Notifier()
-    private var refreshing = false
-    private var restored = false
+    var accounts: [String] = []
+    /// Every session, with your own names for them.
+    private(set) var sessions: [Session] = []
+    @ObservationIgnored private var found: [Session] = [] { didSet { nameSessions() } }
+    @ObservationIgnored private var byID: [String: Session] = [:]
+    var library = Library.load() { didSet { if library != oldValue { library.save(); if library.names != oldValue.names { nameSessions() } } } }
+    var naming: Naming?
+    var usage: [String: Usage] = [:]
+    private(set) var running: [Running] = [] { didSet { runningByID = Dictionary(running.compactMap { r in r.id.map { ($0, r) } }) { a, _ in a } } }
+    private(set) var runningByID: [String: Running] = [:]
+    var tools: [Tool] = []
+    var providers: [String: String] = [:]
+    var checking: Set<String> = []
+    var moving: Set<String> = []
+    var tabs: [Tab] = []
+    var error: String?
+    var loaded = false
+    var place: Place? { didSet { if place != oldValue { moved() } } }
+    /// The account that opens Claude sessions.
+    var account: String? { didSet { if let account { UserDefaults.standard.set(account, forKey: "account") } } }
+    static let maxPanes = 4
+    private(set) var panes: [Pane] = []
+    /// The pane you are typing in.
+    private(set) var focus: UUID?
+    var arrangement = Arrangement(rawValue: UserDefaults.standard.string(forKey: "arrangement") ?? "") ?? .columns {
+        didSet { UserDefaults.standard.set(arrangement.rawValue, forKey: "arrangement") }
+    }
+    var closing: Tab?
+    var addingAfterInstall = false
+    @ObservationIgnored let notifier = Notifier()
+    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var restored = false
+    @ObservationIgnored private var watcher: Watcher?
+    @ObservationIgnored private var changed: Set<Change> = []
+    @ObservationIgnored private var lastLive = Date.distantPast
+    @ObservationIgnored private var lastRefresh = Date.distantPast
+    private enum Change { case status, usage, sessions }
 
     var tab: Tab? { if case .tab(let id) = place { return tabs.first { $0.id == id } } else { return nil } }
 
     /// The tool an account belongs to; nil for Claude Code.
     func tool(_ name: String?) -> Tool? { name.flatMap { providers[$0] }.flatMap { id in tools.first { $0.id == id } } }
-    /// What the selected account can open.
-    var listed: [Session] { sessions.filter { tool(account) == nil ? $0.account == nil : $0.account == account } }
+    /// The sessions that belong in a place, newest first. Archived ones only show up in the archive.
+    func sessions(in place: Place?) -> [Session] {
+        if place == .archived { return sessions.filter { library.archived.contains($0.id) } }
+        let owner: String?? = if case .account(let a) = place { .some(tool(a) == nil ? nil : a) } else { .none }
+        return sessions.filter { s in
+            guard !library.archived.contains(s.id) else { return false }
+            switch place {
+            case .account: return s.account == owner!
+            case .pinned: return library.pinned.contains(s.id)
+            case .folder(let f): return library.filed[s.id] == f
+            case .category(let c): return library.tagged[s.id]?.contains(c) == true
+            default: return true
+            }
+        }
+    }
+    func session(_ sid: String?) -> Session? { sid.flatMap { byID[$0] } }
+    private func nameSessions() {
+        let list = found.map { s in
+            guard let n = library.names[s.id] else { return s }
+            var s = s; s.title = n; return s
+        }
+        byID = Dictionary(list.map { ($0.id, $0) }) { a, _ in a }
+        if sessions != list { sessions = list }
+        for t in tabs { if let sid = t.sid, let n = library.names[sid] ?? byID[sid]?.title, t.title != n { t.title = n } }
+    }
+
+    // MARK: Naming and sorting sessions
+
+    func currentName(_ n: Naming) -> String {
+        switch n {
+        case .folder(let id): library.folders.first { $0.id == id }?.name ?? ""
+        case .section(let id): library.sections.first { $0.id == id }?.name ?? ""
+        case .category(let id): library.categories.first { $0.id == id }?.name ?? ""
+        case .session(let id): session(id)?.title ?? tabs.first { $0.sid == id }?.title ?? ""
+        default: ""
+        }
+    }
+    func finish(_ n: Naming, as typed: String) {
+        let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if case .session(let id) = n { library.rename(id, name); return }
+        guard !name.isEmpty else { return }
+        var l = library
+        switch n {
+        case .newFolder(let section, let ids): let f = Library.Folder(name: name, section: section); l.folders.append(f); l.file(ids, in: f.id)
+        case .newSection: l.sections.append(.init(name: name))
+        case .newCategory(let ids): let c = Library.Category(name: name, color: l.categories.count); l.categories.append(c); if !ids.isEmpty { l.toggle(c.id, on: ids) }
+        case .folder(let id): if let i = l.folders.firstIndex(where: { $0.id == id }) { l.folders[i].name = name }
+        case .section(let id): if let i = l.sections.firstIndex(where: { $0.id == id }) { l.sections[i].name = name }
+        case .category(let id): if let i = l.categories.firstIndex(where: { $0.id == id }) { l.categories[i].name = name }
+        case .session: break
+        }
+        library = l
+    }
+    func removeFolder(_ id: UUID) { library.removeFolder(id); if place == .folder(id) { place = .overview } }
+    func removeCategory(_ id: UUID) { library.removeCategory(id); if place == .category(id) { place = .overview } }
+
+    // MARK: Split view
+
+    /// Keeps the panes in step with what you pick in the sidebar.
+    private func moved() {
+        if case .account(let a) = place { account = a }
+        guard case .tab(let id) = place else { return }
+        if let p = panes.first(where: { $0.tab == id }) { focus = p.id }
+        else if let i = panes.firstIndex(where: { $0.id == focus }) { panes[i].tab = id }
+        else { let p = Pane(tab: id); panes = [p]; focus = p.id }
+        save()
+    }
+    func tab(in p: Pane) -> Tab? { p.tab.flatMap { id in tabs.first { $0.id == id } } }
+    func focus(_ p: Pane) { focus = p.id; if let t = p.tab { place = .tab(t) } }
+    /// Adds a pane beside the current one: with this session, or empty so you can pick.
+    func split(_ t: Tab? = nil) {
+        if let t, panes.contains(where: { $0.tab == t.id }) { place = .tab(t.id); return }
+        guard !panes.isEmpty, panes.count < Self.maxPanes else { if let t { place = .tab(t.id) }; return }
+        let p = Pane(tab: t?.id)
+        panes.insert(p, at: (panes.firstIndex { $0.id == focus } ?? panes.count - 1) + 1); focus = p.id
+        if let t { place = .tab(t.id) } else if tab == nil, let first = panes.first(where: { $0.tab != nil })?.tab { place = .tab(first); focus = p.id }
+        save()
+    }
+    /// Takes a pane away. Its session stays open in the sidebar.
+    func closePane(_ p: Pane) {
+        guard let i = panes.firstIndex(where: { $0.id == p.id }) else { return }
+        panes.remove(at: i)
+        if focus == p.id || tab == nil { settle(near: i) }
+        save()
+    }
+    private func settle(near i: Int) {
+        let next = panes.isEmpty ? nil : panes[min(i, panes.count - 1)]
+        if let p = next?.tab != nil ? next : panes.first(where: { $0.tab != nil }) { focus(p) }
+        else { panes = []; focus = nil; place = .overview }
+    }
+    func stepPane(_ by: Int) {
+        guard panes.count > 1, let i = panes.firstIndex(where: { $0.id == focus }) else { return }
+        focus(panes[(i + by + panes.count) % panes.count])
+    }
 
     // MARK: Keeping up to date
 
     func refresh(quiet: Bool = false) async {
         do {
-            let s = try JSONDecoder().decode(Snapshot.self, from: try await Backend.background(["json"]))
+            changed.remove(.sessions); lastRefresh = .now; lastLive = .now
+            let s = try await Task.detached { try JSONDecoder().decode(Snapshot.self, from: Backend.run(["json"])) }.value
             if accounts != s.accounts { accounts = s.accounts }
-            if sessions != s.sessions { sessions = s.sessions }
+            if found != s.sessions { found = s.sessions }
             if tools != s.tools { tools = s.tools }
             if providers != s.providers { providers = s.providers }
             for t in tabs where t.tool != nil && t.kind == .session { identify(t) }
             apply(Live(running: s.running, usage: s.usage))
             if account == nil || !accounts.contains(account!) {
+                let saved = UserDefaults.standard.string(forKey: "account") ?? ""
                 account = accounts.contains(saved) ? saved : accounts.first
             }
-            if place == nil, let account { place = .account(account) }
-            if case .account(let a) = place, !accounts.contains(a) { place = account.map { .account($0) } }
+            if place == nil { place = .overview }
+            if case .account(let a) = place, !accounts.contains(a) { place = .overview }
             if !restored { restored = true; restore() }
         } catch { if !quiet { self.error = error.localizedDescription } }
         if !loaded { loaded = true }
@@ -153,7 +278,8 @@ enum Place: Hashable { case account(String), tab(UUID) }
     func live() async {
         guard !refreshing else { return }
         refreshing = true; defer { refreshing = false }
-        if let d = try? await Backend.background(["live"]), let l = try? JSONDecoder().decode(Live.self, from: d) { apply(l) }
+        changed.subtract([.status, .usage]); lastLive = .now
+        if let l = try? await Task.detached(operation: { try JSONDecoder().decode(Live.self, from: Backend.run(["live"])) }).value { apply(l) }
     }
     private func apply(_ l: Live) {
         if usage != l.usage { usage = l.usage }
@@ -161,8 +287,9 @@ enum Place: Hashable { case account(String), tab(UUID) }
         for t in tabs where t.isRunning && t.kind == .session && t.tool == nil {
             guard let r = l.running.first(where: { $0.pid == t.pid }) else { continue }
             if t.sid != r.id { t.sid = r.id }
+            fileNew(t)
             follow(t, r)
-            let name = sessions.first { $0.id == r.id }?.title ?? r.title
+            let name = r.id.flatMap { library.names[$0] } ?? session(r.id)?.title ?? r.title
             if t.title != name { t.title = name }
         }
         save()
@@ -176,7 +303,14 @@ enum Place: Hashable { case account(String), tab(UUID) }
                     && URL(fileURLWithPath: $0.cwd).resolvingSymlinksInPath().path == cwd
             }.min { ($0.created ?? 0) < ($1.created ?? 0) }?.id
         }
-        if let s = sessions.first(where: { $0.id == t.sid }), t.title != s.title { t.title = s.title }
+        fileNew(t)
+        if let s = session(t.sid), t.title != s.title { t.title = s.title }
+    }
+    /// A session started from inside a folder goes into it as soon as it has an ID.
+    private func fileNew(_ t: Tab) {
+        guard let f = t.folder, let sid = t.sid else { return }
+        t.folder = nil
+        if library.folders.contains(where: { $0.id == f }) { library.file([sid], in: f) }
     }
     private func follow(_ t: Tab, _ r: Running) {
         if let a = r.account, t.account != a { t.account = a }  // Changed with /login.
@@ -200,30 +334,51 @@ enum Place: Hashable { case account(String), tab(UUID) }
 
     private func save() {
         guard restored else { return }
-        let list = tabs.compactMap { t in t.kind == .session && (t.sid != nil || t.tool != nil) ? SavedTab(sid: t.sid, account: t.account, title: t.title, cwd: t.cwd) : nil }
+        let list = tabs.compactMap { t in t.kind == .session && (t.sid != nil || t.tool != nil) ? SavedTab(sid: t.sid, account: t.account, title: t.title, cwd: t.cwd, pane: panes.count > 1 ? panes.firstIndex { $0.tab == t.id } : nil) : nil }
         let data = try? JSONEncoder().encode(list)
         if data != UserDefaults.standard.data(forKey: "tabs") { UserDefaults.standard.set(data, forKey: "tabs") }
     }
     private func restore() {
         notifier.onOpen = { [weak self] id in if self?.tabs.contains(where: { $0.id == id }) == true { self?.place = .tab(id) } }
         guard let d = UserDefaults.standard.data(forKey: "tabs"), let list = try? JSONDecoder().decode([SavedTab].self, from: d) else { return }
+        var shown: [(Int, UUID)] = []
         for s in list where accounts.contains(s.account) {
             let tool = tool(s.account)
-            if let sid = s.sid { guard process(sid) == nil, sessions.contains(where: { $0.id == sid }) else { continue } }
+            if let sid = s.sid { guard process(sid) == nil, session(sid) != nil else { continue } }
             else if tool == nil { continue }
             let t = Tab(account: s.account, title: s.title, sid: s.sid, cwd: s.cwd, tool: tool)
             t.phase = .paused; t.onEnd = { [weak self] t, code in self?.ended(t, code) }
             tabs.append(t)
+            if let p = s.pane { shown.append((p, t.id)) }
         }
+        if shown.count > 1 { panes = shown.sorted { $0.0 < $1.0 }.map { Pane(tab: $0.1) }; focus = panes.first?.id }
     }
     func watch() async {
         await refresh()
-        var n = 0
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(3)); n += 1
-            if n % 10 == 0 { await refresh(quiet: true) }
-            else if tabs.contains(where: \.isRunning) || NSApp.isActive { await live() }
+        let state = (Backend.state as NSString)
+        watcher = Watcher([Backend.home + "/.claude/sessions", Backend.home + "/.claude/projects",
+                           state.appendingPathComponent("usage"), state.appendingPathComponent("homes")]) { [weak self] paths in
+            MainActor.assumeIsolated {
+                for p in paths where !p.hasSuffix("/.lock") {
+                    self?.changed.insert(p.contains("/.claude/sessions/") ? .status : p.contains("/usage/") ? .usage : .sessions)
+                }
+            }
         }
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            await look()
+        }
+    }
+    /// Reads again only when something changed, with an occasional look in case a change was missed.
+    private func look() async {
+        let open = tabs.contains(where: \.isRunning), active = NSApp.isActive
+        guard open || active else { return }
+        let sinceLive = -lastLive.timeIntervalSinceNow, sinceRefresh = -lastRefresh.timeIntervalSinceNow
+        if sinceRefresh > 300 || changed.contains(.sessions) && sinceRefresh > (active ? 15 : 60) { await refresh(quiet: true) }
+        else if changed.contains(.status) && sinceLive > 1 || changed.contains(.usage) && sinceLive > 5 || sinceLive > 20 { await live() }
+    }
+    func checkAll() async {
+        await withTaskGroup(of: Void.self) { g in for a in accounts where tool(a) == nil { g.addTask { await self.check(a) } } }
     }
     func check(_ name: String) async {
         guard checking.insert(name).inserted else { return }
@@ -234,11 +389,12 @@ enum Place: Hashable { case account(String), tab(UUID) }
 
     // MARK: Sessions
 
-    func process(_ sid: String) -> Running? { running.first { $0.id == sid } }
+    func process(_ sid: String) -> Running? { runningByID[sid] }
     func openTab(_ sid: String) -> Tab? { tabs.first { $0.sid == sid && ($0.isRunning || $0.phase == .switching) } }
 
     private func add(_ t: Tab, _ args: [String]) {
         t.onEnd = { [weak self] t, code in self?.ended(t, code) }
+        if case .folder(let f) = place, t.kind == .session, t.sid == nil { t.folder = f }
         tabs.append(t); place = .tab(t.id)
         notifier.prepare()
         t.start(args)
@@ -267,7 +423,10 @@ enum Place: Hashable { case account(String), tab(UUID) }
                 do { _ = try await Backend.background(["stop", s.id]) } catch { self.error = error.localizedDescription; return }
             }
         }
-        tabs.removeAll { $0.sid == s.id && !$0.isRunning }
+        for old in tabs where old.sid == s.id && !old.isRunning {  // Take its place, also in a split.
+            tabs.removeAll { $0.id == old.id }
+            if let i = panes.firstIndex(where: { $0.tab == old.id }) { panes[i].tab = nil; focus = panes[i].id }
+        }
         add(Tab(account: name, title: s.title, sid: s.id, cwd: s.cwd, tool: tool(name)), args)
     }
 
@@ -284,7 +443,7 @@ enum Place: Hashable { case account(String), tab(UUID) }
             error = "The session did not stop, so the account was not changed."; return
         }
         t.account = name
-        if let sid = t.sid, r?.saved ?? sessions.contains(where: { $0.id == sid }) {
+        if let sid = t.sid, r?.saved ?? (session(sid) != nil) {
             t.start(["resume", name, sid] + (carryOn ? [Self.carryOn] : []), fresh: true)
         } else if t.tool != nil, !t.view.getTerminal().getBufferAsData().isEmpty || before == .paused {
             t.start(["continue", name, t.cwd], fresh: true)
@@ -317,8 +476,8 @@ enum Place: Hashable { case account(String), tab(UUID) }
 
     func isFull(_ t: Tab) -> Bool { t.isRunning && t.kind == .session && t.limited }
 
-    func newSession() {
-        guard let account else { return }
+    func newSession(as name: String? = nil) {
+        guard let account = name ?? account else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         panel.message = "Choose the folder Claude should work in"; panel.prompt = "Start"
@@ -338,7 +497,8 @@ enum Place: Hashable { case account(String), tab(UUID) }
         do { try Backend.terminal(["resume", account, s.id]) } catch { self.error = error.localizedDescription }
     }
     func requestClose(_ t: Tab) {
-        if t.isRunning && (t.status == "busy" || t.tool != nil) { closing = t }  // Other tools do not say if they are busy. else { Task { await close(t) } }
+        if t.isRunning && (t.status == "busy" || t.tool != nil) { closing = t }  // Other tools do not say if they are busy.
+        else { Task { await close(t) } }
     }
     func step(_ by: Int) {
         guard !tabs.isEmpty else { return }
@@ -346,8 +506,13 @@ enum Place: Hashable { case account(String), tab(UUID) }
         place = .tab(tabs[(i + by + tabs.count) % tabs.count].id)
     }
     func remove(_ t: Tab) {
+        let shown = place == .tab(t.id)
         tabs.removeAll { $0.id == t.id }
-        if case .tab(let id) = place, id == t.id { place = tabs.last.map { .tab($0.id) } ?? account.map { .account($0) } }
+        if let i = panes.firstIndex(where: { $0.tab == t.id }) {
+            panes.remove(at: i)
+            if shown { settle(near: i) } else if !panes.contains(where: { $0.id == focus }) { focus = panes.first?.id }
+        } else if shown { place = .overview }
+        if shown, panes.isEmpty, let t = tabs.last { place = .tab(t.id) }
     }
     func close(_ t: Tab) async {
         t.onEnd = nil
