@@ -18,7 +18,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.dir = t.name
         for k, v in {"HOME": t.name, "SUPPORT": t.name + "/support", "NAMES": t.name + "/state/accounts.json",
-                     "USAGE": t.name + "/state/usage"}.items():
+                     "USAGE": t.name + "/state/usage", "OTHERS": t.name + "/state/others.json"}.items():
             p = mock.patch.object(roster, k, v); p.start(); self.addCleanup(p.stop)
         roster.save(["home", "work"])
         now = int(time.time()); self.home, self.work = now + 200000, now + 400000
@@ -90,6 +90,72 @@ class Accounts(Base):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y", "KEEP": "z"}):
             env = roster.clean_env()
         self.assertEqual((env.get("KEEP"), "CLAUDE_CODE_OAUTH_TOKEN" in env, "ANTHROPIC_API_KEY" in env), ("z", False, False))
+
+
+
+class OtherTools(Base):
+    """File formats as written by Codex 0.180, Gemini CLI 0.74 and Copilot CLI 1.0.129."""
+    def setUp(self):
+        super().setUp()
+        self.proj = os.path.join(self.dir, "proj"); os.makedirs(self.proj)
+        roster.save_others({"cx": {"tool": "codex"}, "gm": {"tool": "gemini"}, "cp": {"tool": "copilot"}})
+
+    def put(self, name, path, *rows):
+        p = os.path.join(roster.home_of(name, roster.others()[name]), path); os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f: f.write("".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
+
+    def found(self): return [(s["account"], s["id"], s["title"], s["cwd"]) for s in roster.other_sessions()]
+
+    def test_codex(self):
+        now = int(time.time())
+        def limits(pct): return {"type": "event_msg", "timestamp": "2026-01-02T03:04:05.000Z", "payload": {"type": "token_count", "rate_limits": {
+            "primary": {"used_percent": pct, "window_minutes": 300, "resets_at": now + 900},
+            "secondary": {"used_percent": 7, "window_minutes": 10080, "resets_at": now + 90000}}}}
+        meta = {"id": "c1", "cwd": self.proj, "timestamp": "2026-01-02T03:04:05.000Z", "source": "cli"}
+        said = {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "Fix  it"}]}}}
+        self.put("cx", "sessions/2026/01/02/rollout-a.jsonl", {"type": "session_meta", "payload": meta}, said, limits(10), limits(33))
+        self.put("cx", "sessions/2026/01/02/rollout-b.jsonl", {"type": "session_meta", "payload": {**meta, "id": "c2", "source": {"subagent": "review"}}})
+        self.assertEqual(self.found(), [("cx", "c1", "Fix it", self.proj)])
+        u = roster.all_usage()["cx"]
+        self.assertEqual((u["five_hour"]["percent"], u["seven_day"]["percent"], u["checked"]), (33, 7, 1767323045))
+
+    def test_gemini(self):
+        self.put("gm", ".gemini/tmp/proj/.project_root", self.proj)
+        self.put("gm", ".gemini/tmp/proj/chats/session-x.jsonl", {"sessionId": "g1", "kind": "main", "startTime": "2026-01-02T03:04:05.000Z"},
+                 {"type": "user", "content": [{"text": "<session_context>"}]}, {"type": "user", "content": [{"text": "Hello"}]})
+        self.assertEqual(self.found(), [("gm", "g1", "Hello", self.proj)])
+
+    def test_copilot(self):
+        self.put("cp", "session-state/p1/workspace.yaml", "id: p1", f"cwd: {self.proj}", 'name: "Say: hi"', "created_at: 2026-01-02T03:04:05.000Z")
+        self.put("cp", "session-state/p1/events.jsonl", {})
+        self.assertEqual(self.found(), [("cp", "p1", "Say: hi", self.proj)])
+
+    def test_broken_files_are_skipped(self):
+        self.put("cx", "sessions/2026/01/02/rollout-a.jsonl", "not json", [1], {"type": "session_meta", "payload": None})
+        self.put("gm", ".gemini/tmp/proj/chats/session-x.jsonl", "")
+        self.put("cp", "session-state/p1/workspace.yaml", "???")
+        self.assertEqual(self.found(), [])
+
+    def test_each_account_has_its_own_folder(self):
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "x", "COPILOT_HOME": "/other"}):
+            a, b = (roster.other_env(n, {"tool": "copilot"}) for n in ("a", "b"))
+        self.assertNotEqual(a["COPILOT_HOME"], b["COPILOT_HOME"]); self.assertNotIn("GITHUB_TOKEN", a)
+        self.assertNotIn("COPILOT_HOME", roster.other_env("a", {"tool": "copilot", "existing": True}) if "COPILOT_HOME" not in os.environ else {})
+
+    def add(self, name, tool, code=0):
+        with mock.patch.object(roster, "find", lambda p: "/x/" + p), redirect_stdout(io.StringIO()), \
+                mock.patch.object(roster.subprocess, "run", return_value=mock.Mock(returncode=code)):
+            roster.add_other(name, tool)
+
+    def test_one_account_only(self):
+        self.add("free", "freebuff")
+        with self.assertRaises(SystemExit): self.add("second", "freebuff")
+        self.add("cx2", "codex"); self.assertIn("cx2", roster.others())
+
+    def test_failed_sign_in_and_used_names(self):
+        for name, tool, code in (("new", "codex", 1), ("home", "codex", 0), ("cx", "gemini", 0)):
+            with self.assertRaises(SystemExit): self.add(name, tool, code)
+        self.assertNotIn("new", roster.others())
 
 
 if __name__ == "__main__":

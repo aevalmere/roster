@@ -26,6 +26,7 @@ struct LimitView: View {
 }
 
 struct UsageView: View {
+    var canCheck = true
     let usage: Usage?
     let checking: Bool
     let check: () -> Void
@@ -49,8 +50,8 @@ struct UsageView: View {
                 }
                 Spacer()
                 if checking { ProgressView().controlSize(.small) }
-                Button("Check Now", action: check).controlSize(.small).disabled(checking)
-                    .help("Sends one tiny message. It uses a little of this account’s limit and can start its 5-hour window.")
+                if canCheck { Button("Check Now", action: check).controlSize(.small).disabled(checking)
+                    .help("Sends one tiny message. It uses a little of this account’s limit and can start its 5-hour window.") }
             }
             .font(.caption).foregroundStyle(.secondary)
         }
@@ -88,7 +89,7 @@ struct TabRow: View {
             .font(.system(size: 9)).frame(width: 14)
             VStack(alignment: .leading, spacing: 1) {
                 Text(tab.title).lineLimit(1)
-                Text(tab.queued.map { "\(tab.account) → \($0)" } ?? tab.account).font(.caption).foregroundStyle(.secondary)
+                Text(tab.queued.map { "\(tab.account) → \($0)" } ?? tab.account + (tab.tool.map { " · \($0.title)" } ?? "")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
             Button(action: close) { Image(systemName: "xmark").font(.caption) }
@@ -104,7 +105,7 @@ struct TerminalPane: View {
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var asking: String?
-    private var others: [String] { model.accounts.filter { $0 != tab.account } }
+    private var others: [String] { model.accounts.filter { $0 != tab.account && model.tool($0) == nil } }
 
     private func short(_ name: String) -> String {
         guard let l = model.usage[name]?.five_hour, !l.expired else { return name }
@@ -130,7 +131,9 @@ struct TerminalPane: View {
                         if let l = u.five_hour, !l.expired { meter("5h", l) }
                         if let l = u.seven_day, !l.expired { meter("Week", l) }
                     }
-                    Menu {
+                    if let tool = tab.tool {
+                        Label("\(tab.account) · \(tool.title)", systemImage: "person.crop.circle").font(.caption)
+                    } else { Menu {
                         Section("Switch to") {
                             ForEach(others, id: \.self) { n in Button(short(n)) { choose(n) } }
                         }
@@ -141,6 +144,7 @@ struct TerminalPane: View {
                     } label: { Label(tab.account, systemImage: "person.crop.circle") }
                         .fixedSize().controlSize(.small).disabled(others.isEmpty || tab.phase == .switching)
                         .help("Switch this session to another account")
+                    }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6).background(.bar)
                 Divider()
@@ -170,9 +174,10 @@ struct TerminalPane: View {
             }
             if case .ended(let code) = tab.phase {
                 HStack {
-                    Text(tab.kind == .signIn ? "Sign-in did not finish." : code == 0 ? "This session has ended." : "This session stopped.")
+                    Text(tab.kind == .install ? "The install did not finish." : tab.kind == .signIn ? "Sign-in did not finish." : code == 0 ? "This session has ended." : "This session stopped.")
                     Spacer()
-                    if tab.kind == .signIn { Button("Try Again") { tab.start(["add", tab.account], fresh: true) } }
+                    if tab.kind == .install { Button("Try Again") { tab.start(["install", tab.tool?.id ?? ""], fresh: true) } }
+                    else if tab.kind == .signIn { Button("Try Again") { tab.start(["add", tab.account] + (tab.tool.map { [$0.id] } ?? []), fresh: true) } }
                     else { Button("Reopen") { Task { await model.reopen(tab) } } }
                     Button("Close", action: close)
                 }
@@ -213,7 +218,7 @@ struct ContentView: View {
     @State private var bringing: Session?
 
     private var shown: [Session] {
-        search.isEmpty ? model.sessions : model.sessions.filter {
+        search.isEmpty ? model.listed : model.listed.filter {
             $0.title.localizedCaseInsensitiveContains(search) || $0.folder.localizedCaseInsensitiveContains(search)
         }
     }
@@ -227,7 +232,15 @@ struct ContentView: View {
             List(selection: $model.place) {
                 Section("Accounts") {
                     ForEach(model.accounts, id: \.self) { name in
-                        HStack { Label(name, systemImage: "person.crop.circle"); Spacer(); Percent(usage: model.usage[name]) }
+                        HStack {
+                            Label {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(name)
+                                    if let t = model.tool(name) { Text(t.title).font(.caption).foregroundStyle(.secondary) }
+                                }
+                            } icon: { Image(systemName: "person.crop.circle") }
+                            Spacer(); Percent(usage: model.usage[name])
+                        }
                             .tag(Place.account(name))
                             .contextMenu { Button("Remove…", role: .destructive) { removing = name } }
                     }
@@ -252,7 +265,7 @@ struct ContentView: View {
                         .navigationTitle(t.title).navigationSubtitle("")
                 } else {
                     home.navigationTitle(model.account ?? "Roster")
-                        .navigationSubtitle(model.account == nil ? "" : "\(model.sessions.count) shared sessions")
+                        .navigationSubtitle(model.account == nil ? "" : "\(model.listed.count) \(model.tool(model.account) == nil ? "shared " : "")sessions")
                 }
             }
             .toolbar {
@@ -261,15 +274,19 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 760, minHeight: 480)
-        .sheet(isPresented: $adding) { AddAccount(existing: model.accounts) { model.signIn($0) } }
+        .sheet(isPresented: $adding) { AddAccount(model: model) }
+        .onChange(of: model.addingAfterInstall) { if model.addingAfterInstall { model.addingAfterInstall = false; adding = true } }
         .confirmationDialog("Remove “\(removing ?? "")”?", isPresented: .init(
             get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { name in
             Button("Remove", role: .destructive) { Task { await model.forget(name) } }
-        } message: { _ in Text("This deletes its saved token from this Mac. Your sessions are kept.") }
-        .confirmationDialog("Claude is still working", isPresented: .init(
+        } message: { name in
+            Text(model.tool(name).map { "It disappears from this list. \($0.title) keeps its own sign-in and history on this Mac." }
+                 ?? "This deletes its saved token from this Mac. Your sessions are kept.")
+        }
+        .confirmationDialog(model.closing?.tool == nil ? "Claude is still working" : "Close this session?", isPresented: .init(
             get: { model.closing != nil }, set: { if !$0 { model.closing = nil } }), presenting: model.closing) { t in
             Button("Stop and Close", role: .destructive) { Task { await model.close(t) } }
-        } message: { _ in Text("Its current step will stop. The conversation is kept, so you can reopen it later.") }
+        } message: { _ in Text("Anything it is doing right now will stop. The conversation is kept, so you can reopen it later.") }
         .confirmationDialog("Bring this session here?", isPresented: .init(
             get: { bringing != nil }, set: { if !$0 { bringing = nil } }), presenting: bringing) { s in
             Button("Bring Here as \(model.account ?? "")") { Task { await model.open(s) } }
@@ -293,8 +310,12 @@ struct ContentView: View {
             }
         } else {
             VStack(spacing: 0) {
-                if let name = model.account {
-                    UsageView(usage: model.usage[name], checking: model.checking.contains(name)) { Task { await model.check(name) } }
+                if let name = model.account, let t = model.tool(name), !t.usage {
+                    Text("\(t.title) doesn’t share its limits with other apps." + (t.id == "antigravity" || t.id == "freebuff" ? " Use New Session to start, or its own history to go back." : ""))
+                        .font(.callout).foregroundStyle(.secondary).padding(14)
+                    Divider()
+                } else if let name = model.account {
+                    UsageView(canCheck: model.tool(name) == nil, usage: model.usage[name], checking: model.checking.contains(name)) { Task { await model.check(name) } }
                     Divider()
                 }
                 List(shown, selection: $selection) { s in row(s) }
@@ -306,7 +327,7 @@ struct ContentView: View {
                     } primaryAction: { ids in
                         if let s = shown.first(where: { ids.contains($0.id) }) { requestOpen(s) }
                     }
-                    .overlay { if shown.isEmpty { ContentUnavailableView("No sessions found", systemImage: "magnifyingglass") } }
+                    .overlay { if shown.isEmpty { ContentUnavailableView(search.isEmpty ? "No sessions yet" : "No sessions found", systemImage: search.isEmpty ? "bubble.left" : "magnifyingglass") } }
                     .searchable(text: $search, prompt: "Search sessions")
             }
         }
@@ -339,34 +360,57 @@ struct ContentView: View {
 }
 
 struct AddAccount: View {
-    let existing: [String]
-    let signIn: (String) -> Void
+    @ObservedObject var model: Model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var pick = ""
+    @State private var existing = false
 
+    private var tool: Tool? { model.tools.first { $0.id == pick } }
     private var validName: Bool { name.range(of: "^[A-Za-z0-9_-]{1,40}$", options: .regularExpression) != nil }
+    private var taken: Bool { model.accounts.contains(name) && model.providers[name] != tool?.id }
+    private var ready: Bool { validName && !taken && tool?.installed != false && tool?.full != true }
+    private var problem: Bool { !name.isEmpty && (!validName || taken) }
     private var hint: String {
         if !name.isEmpty && !validName { return "Use letters, numbers, - or _." }
-        if existing.contains(name) { return "This replaces the saved sign-in for “\(name)”." }
-        return "Your browser opens so you can approve the account. It’s then saved in your Mac’s Keychain."
+        if taken { return "That name is already in use." }
+        if model.accounts.contains(name) { return "This replaces the saved sign-in for “\(name)”." }
+        guard let tool else { return "Your browser opens so you can approve the account. It’s then saved in your Mac’s Keychain." }
+        if existing { return "This uses the sign-in and history \(tool.title) already has on this Mac." }
+        return "\(tool.title) handles the sign-in itself and keeps it on this Mac."
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Add Account").font(.title2.bold())
-            TextField("Name", text: $name, prompt: Text("Name, like work or personal")).textFieldStyle(.roundedBorder)
-            Text(hint).font(.callout)
-                .foregroundStyle(!name.isEmpty && !validName ? Color.red : Color.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Picker("Tool", selection: $pick) {
+                Text("Claude Code").tag("")
+                ForEach(model.tools) { Text($0.title).tag($0.id) }
+            }
+            .onChange(of: pick) { existing = false }
+            if let tool, tool.full {
+                Text(tool.note ?? "Only one account is possible.").foregroundStyle(.secondary)
+            } else if let tool, !tool.installed {
+                Text("\(tool.title) isn’t installed yet. This installs it:").foregroundStyle(.secondary)
+                Text(tool.install).font(.callout.monospaced()).textSelection(.enabled)
+            } else {
+                TextField("Name", text: $name, prompt: Text("Name, like work or personal")).textFieldStyle(.roundedBorder)
+                if tool?.existing == true { Toggle("Use my existing sign-in", isOn: $existing) }
+                Text(hint).font(.callout).foregroundStyle(problem ? Color.red : Color.secondary)
+                if let note = tool?.note { Text(note).font(.callout).foregroundStyle(.secondary) }
+            }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Sign In…") {
-                    signIn(name); dismiss()
+                if let tool, !tool.installed {
+                    Button("Install") { model.install(tool); dismiss() }.keyboardShortcut(.defaultAction)
+                } else {
+                    Button(existing ? "Add" : "Sign In…") { model.signIn(name, tool: tool, existing: existing); dismiss() }
+                        .keyboardShortcut(.defaultAction).disabled(!ready)
                 }
-                .keyboardShortcut(.defaultAction).disabled(!validName)
             }
         }
-        .padding(20).frame(width: 400)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(20).frame(width: 420)
     }
 }

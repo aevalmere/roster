@@ -4,12 +4,13 @@
 Sessions stay in ~/.claude. Each account's token is kept in the macOS Keychain.
   roster                         pick an account, then a session
   roster          add NAME       save an account
+  roster          add NAME TOOL   save a codex, gemini, copilot, antigravity or freebuff account
   roster          remove NAME    forget an account
   roster          list           show accounts
   roster          sessions       show sessions
   roster          usage [NAME]   show saved limits; with NAME, check now (sends one tiny message)
 """
-import fcntl, getpass, glob, json, os, pty, re, shlex, signal, subprocess, sys, time
+import calendar, fcntl, getpass, glob, json, os, pty, re, shlex, shutil, signal, subprocess, sys, time
 HOME = os.path.expanduser("~")
 SUPPORT = HOME + "/Library/Application Support/Claude"
 NAMES = HOME + "/.local/share/roster/accounts.json"  # names only
@@ -46,6 +47,7 @@ def clean_env():
             if not k.startswith(("CLAUDE", "ANTHROPIC_"))}
 
 def add(name):
+    if name in others(): sys.exit(f"The name '{name}' is already in use.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
         sys.exit("Use letters, numbers, - or _ for the name.")
     print(f"\nYour browser will open. Approve the account you want to save as '{name}'.")
@@ -96,6 +98,13 @@ def get(name):
     return r.stdout.strip() if r.returncode == 0 else None
 
 def remove(name):
+    mine = others()
+    if name in mine:
+        home = home_of(name, mine[name])
+        del mine[name]
+        save_others(mine)
+        print(f"Removed '{name}'." + (f" Its sign-in and history are still in {home}." if home else ""))
+        return
     if name not in names(): sys.exit(f"No account named '{name}'.")
     subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", SERVICE, "-a", name], capture_output=True)
     save([n for n in names() if n != name])
@@ -357,11 +366,207 @@ def launch(name, cwd, args):
     os.execve(exe, [exe] + with_statusline(name) + args, env)
 
 def resume(name, sid, prompt=None):
+    if name in others():
+        for o in other_sessions():
+            if o["id"] == sid and o["account"] == name:
+                launch_other(name, o["cwd"], [a.format(sid) for a in TOOLS[others()[name]["tool"]]["resume"]])
+        sys.exit("That session is no longer available.")
     if any(p["id"] == sid and not p["inClaudeApp"] for p in running()):
         sys.exit("That session is already open. Close it there first.")
     for s in sessions():
         if s[3] == sid: launch(name, s[2], ["--resume", sid] + ([prompt] if prompt else []))
     sys.exit("That session is no longer available.")
+
+# Other tools. "home" is the setting that gives an account its own folder, so its
+# sign-in and history stay apart. Tools without one, or whose terms allow only one
+# account, are limited to a single account.
+TOOLS = {
+    "codex": {"title": "Codex", "bin": "codex", "home": "CODEX_HOME", "default": ".codex", "login": ["login"],
+              "resume": ["resume", "{}"], "brew": ["--cask", "codex"], "npm": "@openai/codex", "drop": ("CODEX_",)},
+    "gemini": {"title": "Gemini CLI", "bin": "gemini", "home": "GEMINI_CLI_HOME", "default": ".gemini",
+               "resume": ["--resume", "{}"], "brew": ["gemini-cli"], "npm": "@google/gemini-cli", "drop": ("GEMINI_CLI_HOME",),
+               "note": "Free, Pro and Ultra Google accounts now use Antigravity instead."},
+    "copilot": {"title": "GitHub Copilot", "bin": "copilot", "home": "COPILOT_HOME", "default": ".copilot", "login": ["login"],
+                "resume": ["--resume={}"], "brew": ["--cask", "copilot-cli"], "npm": "@github/copilot",
+                "drop": ("COPILOT_HOME", "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")},
+    "antigravity": {"title": "Antigravity", "bin": "agy", "login": ["login"], "continue": ["--continue"],
+                    "brew": ["--cask", "antigravity-cli"], "note": "Antigravity can only be signed in to one account at a time."},
+    "freebuff": {"title": "Freebuff", "bin": "freebuff", "login": ["login"], "continue": ["--continue"],
+                 "npm": "freebuff", "note": "Freebuff\u2019s terms allow one account per person."},
+}
+OTHERS = os.path.dirname(NAMES) + "/others.json"  # {name: {"tool", "existing"}}
+
+def others():
+    try:
+        with open(OTHERS) as f: d = json.load(f)
+    except (OSError, ValueError): return {}
+    return {n: i for n, i in d.items() if i.get("tool") in TOOLS}
+
+def save_others(d):
+    os.makedirs(os.path.dirname(OTHERS), mode=0o700, exist_ok=True)
+    with open(OTHERS + ".tmp", "w") as f: json.dump(d, f)
+    os.replace(OTHERS + ".tmp", OTHERS)
+
+def find(program):
+    """Apps start with a short PATH, so look in the usual places as well."""
+    dirs = [HOME + d for d in ("/.local/bin", "/.npm-global/bin", "/.bun/bin", "/.volta/bin")]
+    dirs += ["/opt/homebrew/bin", "/usr/local/bin"] + sorted(glob.glob(HOME + "/.nvm/versions/node/*/bin"), reverse=True)
+    return shutil.which(program) or shutil.which(program, path=":".join(dirs))
+
+def home_of(name, info):
+    """The folder this account's tool keeps everything in."""
+    t = TOOLS[info["tool"]]
+    if "home" not in t: return None
+    if info.get("existing"): return HOME if info["tool"] == "gemini" else f"{HOME}/{t['default']}"
+    return f"{os.path.dirname(NAMES)}/homes/{info['tool']}-{name}"
+
+def other_env(name, info):
+    t = TOOLS[info["tool"]]
+    env = {k: v for k, v in clean_env().items() if not k.startswith(t.get("drop", ()) or ("\0",))}
+    home = home_of(name, info)
+    if home:
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        if not info.get("existing"): env[t["home"]] = home
+    return env
+
+def tool_list():
+    used = [i["tool"] for i in others().values()]
+    out = []
+    for key, t in TOOLS.items():
+        out.append({"id": key, "title": t["title"], "installed": bool(find(t["bin"])), "install": " ".join(install_command(key) or []),
+                    "note": t.get("note"), "full": "home" not in t and key in used, "usage": key == "codex",
+                    "existing": "home" in t and os.path.isdir(f"{HOME}/{t['default']}")
+                                and not any(i["tool"] == key and i.get("existing") for i in others().values())})
+    return out
+
+def install_command(key):
+    t = TOOLS[key]
+    if "brew" in t and find("brew"): return ["brew", "install"] + t["brew"]
+    if "npm" in t: return ["npm", "install", "-g", t["npm"]]
+    return ["brew", "install"] + t["brew"]
+
+def install(key):
+    if key not in TOOLS: sys.exit(f"Unknown tool '{key}'.")
+    cmd = install_command(key)
+    program = find(cmd[0])
+    if not program:
+        sys.exit(f"This needs {'Homebrew (https://brew.sh)' if cmd[0] == 'brew' else 'Node.js (https://nodejs.org)'}. Install it, then try again.")
+    print("Running: " + " ".join(cmd) + "\n")
+    if subprocess.run([program] + cmd[1:], env=clean_env(), cwd=HOME).returncode: sys.exit("\nThe install did not finish.")
+    if not find(TOOLS[key]["bin"]): sys.exit("\nInstalled, but the command was not found. Open a new Terminal window and check it runs there.")
+
+def add_other(name, key, existing=False):
+    if key not in TOOLS: sys.exit(f"Unknown tool '{key}'.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name): sys.exit("Use letters, numbers, - or _ for the name.")
+    t, all_others = TOOLS[key], others()
+    if name in names() or (name in all_others and all_others[name]["tool"] != key): sys.exit(f"The name '{name}' is already in use.")
+    if "home" not in t and any(i["tool"] == key and n != name for n, i in all_others.items()): sys.exit(t["note"])
+    program = find(t["bin"])
+    if not program: sys.exit(f"{t['title']} is not installed. Install it with: {' '.join(install_command(key))}")
+    info = {"tool": key, "existing": bool(existing) and "home" in t}
+    if not info["existing"] and "login" in t:
+        print(f"\nSign in with the {t['title']} account you want to save as '{name}'.\n")
+        if subprocess.run([program] + t["login"], env=other_env(name, info), cwd=HOME).returncode:
+            sys.exit("Sign-in did not finish; nothing was saved.")
+    all_others[name] = info
+    save_others(all_others)
+    print(f"Saved '{name}'.")
+
+def launch_other(name, cwd, args):
+    info = others()[name]
+    t = TOOLS[info["tool"]]
+    program = find(t["bin"])
+    if not program: sys.exit(f"{t['title']} is not installed. Install it with: {' '.join(install_command(info['tool']))}")
+    env = other_env(name, info)
+    os.chdir(cwd)
+    os.execve(program, [program] + args, env)
+
+def codex_session(path):
+    head, _ = ends(path, 1024)
+    meta = next((d["payload"] for d in head if d.get("type") == "session_meta"), None)
+    if not meta: return None
+    if isinstance(meta.get("source"), dict): return None  # A helper agent, not a session of its own.
+    title = ""
+    for d in head:
+        p = d.get("payload") or {}
+        if p.get("type") == "user_message": title = p.get("message") or ""
+        elif p.get("type") == "item_completed" and (p.get("item") or {}).get("type") == "UserMessage":
+            title = " ".join(c.get("text", "") for c in p["item"].get("content") or [])
+        if title: break
+    return meta.get("id"), meta.get("cwd"), title, meta.get("timestamp")
+
+def gemini_session(path):
+    head, _ = ends(path, 1024)
+    if not head or not head[0].get("sessionId") or head[0].get("kind") not in (None, "main"): return None
+    try:
+        with open(os.path.dirname(os.path.dirname(path)) + "/.project_root") as f: cwd = f.read().strip()
+    except OSError: return None
+    asked = (d.get("content") for d in head if d.get("type") == "user")
+    texts = (" ".join(c.get("text", "") for c in a) if isinstance(a, list) else str(a or "") for a in asked)
+    return head[0]["sessionId"], cwd, next((t for t in texts if t.strip() and not t.startswith("<")), ""), head[0].get("startTime")
+
+def copilot_session(path):
+    d = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            k, sep, v = line.rstrip("\n").partition(": ")
+            if sep and not line.startswith(" "): d[k] = v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'" else v
+    return d.get("id"), d.get("cwd"), d.get("name") or d.get("summary") or "", d.get("created_at")
+
+READERS = {"codex": ("sessions/*/*/*/rollout-*.jsonl", codex_session), "gemini": (".gemini/tmp/*/chats/session-*.jsonl", gemini_session),
+           "copilot": ("session-state/*/workspace.yaml", copilot_session)}
+
+def other_sessions():
+    out = []
+    for name, info in others().items():
+        if info["tool"] not in READERS: continue
+        pattern, read = READERS[info["tool"]]
+        paths = glob.glob(f"{glob.escape(home_of(name, info))}/{pattern}")
+        for p in sorted(paths, key=os.path.getmtime, reverse=True)[:200]:
+            try: s = read(p)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError): continue
+            if not s or not s[0] or not os.path.isdir(s[1] or ""): continue
+            changed = max(os.path.getmtime(q) for q in (p, os.path.dirname(p) + "/events.jsonl") if os.path.exists(q))
+            out.append({"id": s[0], "title": " ".join(s[2].split())[:120] or "Untitled", "cwd": s[1], "updated": changed,
+                        "created": utc(s[3], changed), "account": name})
+    return sorted(out, key=lambda s: -s["updated"])
+
+def utc(text, fallback):
+    """Seconds for a time like 2026-01-31T12:00:00.000Z."""
+    try: return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (TypeError, ValueError): return fallback
+
+def codex_usage(name, info):
+    """Codex notes the plan limits in its session files after each reply."""
+    paths = glob.glob(f"{glob.escape(home_of(name, info))}/sessions/*/*/*/rollout-*.jsonl")
+    d = {"recent": sum(os.path.getmtime(p) > time.time() - 7 * 86400 for p in paths)}
+    for p in sorted(paths, key=os.path.getmtime, reverse=True)[:5]:
+        for row in reversed(ends(p)[1]):
+            limits = (row.get("payload") or {}).get("rate_limits") if row.get("type") == "event_msg" else None
+            if not isinstance(limits, dict): continue
+            for w in (limits.get("primary"), limits.get("secondary")):
+                if not isinstance(w, dict) or w.get("used_percent") is None or not w.get("resets_at"): continue
+                key = "five_hour" if (w.get("window_minutes") or 0) <= 1440 else "seven_day"
+                d[key] = {"percent": w["used_percent"], "resets": w["resets_at"]}
+            if "five_hour" in d or "seven_day" in d:
+                d["checked"] = utc(row.get("timestamp"), os.path.getmtime(p))
+                return d
+    return d
+
+def all_usage():
+    out = {n: usage_for(n) for n in names()}
+    for n, i in others().items(): out[n] = codex_usage(n, i) if i["tool"] == "codex" else {"recent": 0}
+    return out
+
+def everything():
+    mine = others()
+    return {"accounts": names() + sorted(mine), "tools": tool_list(), "providers": {n: i["tool"] for n, i in mine.items()},
+            "usage": all_usage(), "running": running(),
+            "sessions": [{"id": s[3], "title": s[1], "cwd": s[2], "updated": s[0] / 1000} for s in sessions()] + other_sessions()}
+
+def go_on(name, cwd):
+    """Reopen the last session of a tool that cannot open one by its ID."""
+    launch_other(name, cwd, TOOLS[others()[name]["tool"]].get("continue", []))
 
 def main():
     while True:
@@ -384,19 +589,22 @@ if __name__ == "__main__":
         a = sys.argv[1:]
         if not a: main()
         elif a[0] == "add" and len(a) == 2: add(a[1])
+        elif a[0] == "add" and len(a) in (3, 4): add_other(a[1], a[2], a[3:] == ["existing"])
+        elif a[0] == "install" and len(a) == 2: install(a[1])
+        elif a[0] == "continue" and len(a) == 3 and a[1] in others(): go_on(a[1], a[2])
+        elif a[0] == "new" and len(a) == 3 and a[1] in others(): launch_other(a[1], a[2], [])
         elif a[0] == "remove" and len(a) == 2: remove(a[1])
         elif a[0] == "store" and len(a) == 2: store(a[1], sys.stdin.read())  # token on stdin
         elif a[0] == "resume" and len(a) in (3, 4): resume(*a[1:])
         elif a[0] == "stop" and len(a) == 2: stop(a[1])
-        elif a == ["live"]: print(json.dumps({"running": running(), "usage": {n: usage_for(n) for n in names()}}))
+        elif a == ["live"]: print(json.dumps({"running": running(), "usage": all_usage()}))
         elif a[0] == "new" and len(a) == 3: launch(a[1], a[2], [])
         elif a == ["json"]:
-            print(json.dumps({"accounts": names(), "usage": {n: usage_for(n) for n in names()}, "running": running(), "sessions": [
-                {"id": s[3], "title": s[1], "cwd": s[2], "updated": s[0] / 1000} for s in sessions()]}))
+            print(json.dumps(everything()))
         elif a[0] == "statusline" and len(a) in (2, 3): statusline(*a[1:])
         elif a == ["usage"]: show_usage()
         elif a[0] == "usage" and len(a) == 2: check(a[1]); show_usage()
-        elif a == ["list"]: print("\n".join(names()) or "No accounts yet.")
+        elif a == ["list"]: print("\n".join(names() + [f"{n} ({TOOLS[i['tool']]['title']})" for n, i in sorted(others().items())]) or "No accounts yet.")
         elif a == ["sessions"]: print("\n".join(label(s) for s in sessions()))
         else: print(__doc__)
     except (KeyboardInterrupt, EOFError):

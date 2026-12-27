@@ -47,11 +47,14 @@ final class ClaudeTerminal: LocalProcessTerminalView {
 
 /// One open session. The account can change while the tab stays put.
 @MainActor final class Tab: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
-    enum Kind { case session, signIn }
+    enum Kind { case session, signIn, install }
     enum Phase: Equatable { case running, switching, paused, ended(Int32?) }
     nonisolated let id = UUID()
     let kind: Kind
     let cwd: String
+    /// Which tool this runs; nil for Claude Code.
+    let tool: Tool?
+    var started = Date.now
     @Published var account: String
     @Published var title: String
     @Published var sid: String?
@@ -66,8 +69,8 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     @Published var view: ClaudeTerminal
     var onEnd: ((Tab, Int32?) -> Void)?
 
-    init(kind: Kind = .session, account: String, title: String, sid: String?, cwd: String) {
-        self.kind = kind; self.account = account; self.title = title; self.sid = sid; self.cwd = cwd
+    init(kind: Kind = .session, account: String, title: String, sid: String?, cwd: String, tool: Tool? = nil) {
+        self.kind = kind; self.account = account; self.title = title; self.sid = sid; self.cwd = cwd; self.tool = tool
         view = ClaudeTerminal(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
         super.init()
     }
@@ -78,7 +81,7 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     /// Runs the switcher through a login shell, so Claude gets the same PATH as in Terminal.
     /// Each step replaces the last, so the process stays the same one all the way to Claude.
     func start(_ args: [String], fresh: Bool = false) {
-        queued = nil; signingIn = nil; busySince = nil
+        queued = nil; signingIn = nil; busySince = nil; started = .now
         if fresh {
             let old = view
             old.processDelegate = nil

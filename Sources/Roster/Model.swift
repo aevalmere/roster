@@ -5,6 +5,9 @@ import UserNotifications
 struct Session: Codable, Identifiable, Hashable {
     let id, title, cwd: String
     let updated: Double
+    var created: Double?
+    /// Set for tools whose sessions belong to one account. Claude sessions are shared.
+    var account: String?
     var date: Date { Date(timeIntervalSince1970: updated) }
     var folder: String { shortFolder(cwd) }
 }
@@ -29,8 +32,14 @@ struct Running: Codable, Hashable {
     let account: String?
     let inClaudeApp, saved, limited: Bool
 }
+/// A coding tool other than Claude Code.
+struct Tool: Codable, Hashable, Identifiable {
+    let id, title, install: String
+    let note: String?
+    let installed, full, usage, existing: Bool
+}
 struct Live: Codable { var running: [Running]; var usage: [String: Usage] }
-struct Snapshot: Codable { var accounts: [String]; var sessions: [Session]; var usage: [String: Usage]; var running: [Running] }
+struct Snapshot: Codable { var accounts: [String]; var sessions: [Session]; var usage: [String: Usage]; var running: [Running]; var tools: [Tool]; var providers: [String: String] }
 struct Failure: LocalizedError { let text: String; var errorDescription: String? { text } }
 
 enum Backend {
@@ -88,7 +97,7 @@ enum Backend {
     }
 }
 
-struct SavedTab: Codable { let sid, account, title, cwd: String }
+struct SavedTab: Codable { let sid: String?; let account, title, cwd: String }
 
 enum Place: Hashable { case account(String), tab(UUID) }
 
@@ -98,6 +107,8 @@ enum Place: Hashable { case account(String), tab(UUID) }
     @Published var sessions: [Session] = []
     @Published var usage: [String: Usage] = [:]
     @Published var running: [Running] = []
+    @Published var tools: [Tool] = []
+    @Published var providers: [String: String] = [:]
     @Published var checking: Set<String> = []
     @Published var moving: Set<String> = []
     @Published var tabs: [Tab] = []
@@ -107,11 +118,17 @@ enum Place: Hashable { case account(String), tab(UUID) }
     @Published var place: Place? { didSet { if case .account(let a) = place { account = a } } }
     @Published var account: String? { didSet { if let account { saved = account } } }
     @Published var closing: Tab?
+    @Published var addingAfterInstall = false
     let notifier = Notifier()
     private var refreshing = false
     private var restored = false
 
     var tab: Tab? { if case .tab(let id) = place { return tabs.first { $0.id == id } } else { return nil } }
+
+    /// The tool an account belongs to; nil for Claude Code.
+    func tool(_ name: String?) -> Tool? { name.flatMap { providers[$0] }.flatMap { id in tools.first { $0.id == id } } }
+    /// What the selected account can open.
+    var listed: [Session] { sessions.filter { tool(account) == nil ? $0.account == nil : $0.account == account } }
 
     // MARK: Keeping up to date
 
@@ -120,6 +137,9 @@ enum Place: Hashable { case account(String), tab(UUID) }
             let s = try JSONDecoder().decode(Snapshot.self, from: try await Backend.background(["json"]))
             if accounts != s.accounts { accounts = s.accounts }
             if sessions != s.sessions { sessions = s.sessions }
+            if tools != s.tools { tools = s.tools }
+            if providers != s.providers { providers = s.providers }
+            for t in tabs where t.tool != nil && t.kind == .session { identify(t) }
             apply(Live(running: s.running, usage: s.usage))
             if account == nil || !accounts.contains(account!) {
                 account = accounts.contains(saved) ? saved : accounts.first
@@ -138,7 +158,7 @@ enum Place: Hashable { case account(String), tab(UUID) }
     private func apply(_ l: Live) {
         if usage != l.usage { usage = l.usage }
         if running != l.running { running = l.running }
-        for t in tabs where t.isRunning && t.kind == .session {
+        for t in tabs where t.isRunning && t.kind == .session && t.tool == nil {
             guard let r = l.running.first(where: { $0.pid == t.pid }) else { continue }
             if t.sid != r.id { t.sid = r.id }
             follow(t, r)
@@ -146,6 +166,17 @@ enum Place: Hashable { case account(String), tab(UUID) }
             if t.title != name { t.title = name }
         }
         save()
+    }
+    /// Other tools do not say which session is open, so match the one that began in this folder.
+    private func identify(_ t: Tab) {
+        if t.sid == nil {
+            let taken = Set(tabs.compactMap(\.sid)), cwd = URL(fileURLWithPath: t.cwd).resolvingSymlinksInPath().path
+            t.sid = sessions.filter {
+                $0.account == t.account && !taken.contains($0.id) && ($0.created ?? 0) >= t.started.timeIntervalSince1970 - 2
+                    && URL(fileURLWithPath: $0.cwd).resolvingSymlinksInPath().path == cwd
+            }.min { ($0.created ?? 0) < ($1.created ?? 0) }?.id
+        }
+        if let s = sessions.first(where: { $0.id == t.sid }), t.title != s.title { t.title = s.title }
     }
     private func follow(_ t: Tab, _ r: Running) {
         if let a = r.account, t.account != a { t.account = a }  // Changed with /login.
@@ -169,15 +200,18 @@ enum Place: Hashable { case account(String), tab(UUID) }
 
     private func save() {
         guard restored else { return }
-        let list = tabs.compactMap { t in t.kind == .session ? t.sid.map { SavedTab(sid: $0, account: t.account, title: t.title, cwd: t.cwd) } : nil }
+        let list = tabs.compactMap { t in t.kind == .session && (t.sid != nil || t.tool != nil) ? SavedTab(sid: t.sid, account: t.account, title: t.title, cwd: t.cwd) : nil }
         let data = try? JSONEncoder().encode(list)
         if data != UserDefaults.standard.data(forKey: "tabs") { UserDefaults.standard.set(data, forKey: "tabs") }
     }
     private func restore() {
         notifier.onOpen = { [weak self] id in if self?.tabs.contains(where: { $0.id == id }) == true { self?.place = .tab(id) } }
         guard let d = UserDefaults.standard.data(forKey: "tabs"), let list = try? JSONDecoder().decode([SavedTab].self, from: d) else { return }
-        for s in list where accounts.contains(s.account) && process(s.sid) == nil && sessions.contains(where: { $0.id == s.sid }) {
-            let t = Tab(account: s.account, title: s.title, sid: s.sid, cwd: s.cwd)
+        for s in list where accounts.contains(s.account) {
+            let tool = tool(s.account)
+            if let sid = s.sid { guard process(sid) == nil, sessions.contains(where: { $0.id == sid }) else { continue } }
+            else if tool == nil { continue }
+            let t = Tab(account: s.account, title: s.title, sid: s.sid, cwd: s.cwd, tool: tool)
             t.phase = .paused; t.onEnd = { [weak self] t, code in self?.ended(t, code) }
             tabs.append(t)
         }
@@ -212,14 +246,16 @@ enum Place: Hashable { case account(String), tab(UUID) }
     private func ended(_ t: Tab, _ code: Int32?) {
         Task {
             await refresh(quiet: true)
-            if t.kind == .signIn, code == 0 { place = .account(t.account); remove(t) }
+            guard code == 0 else { return }
+            if t.kind == .signIn { place = .account(t.account); remove(t) }
+            if t.kind == .install { remove(t); addingAfterInstall = true }
         }
     }
 
     /// Opens a session here. One already open in Terminal is closed there first, then picked up.
     func open(_ s: Session, as name: String? = nil) async {
         if let t = openTab(s.id) { place = .tab(t.id); return }
-        guard let name = name ?? account, moving.insert(s.id).inserted else { return }
+        guard let name = s.account ?? name ?? account, moving.insert(s.id).inserted else { return }
         defer { moving.remove(s.id) }
         await live()
         var args = ["resume", name, s.id]
@@ -232,12 +268,12 @@ enum Place: Hashable { case account(String), tab(UUID) }
             }
         }
         tabs.removeAll { $0.sid == s.id && !$0.isRunning }
-        add(Tab(account: name, title: s.title, sid: s.id, cwd: s.cwd), args)
+        add(Tab(account: name, title: s.title, sid: s.id, cwd: s.cwd, tool: tool(name)), args)
     }
 
     /// Same tab, same conversation, different account.
     func change(_ t: Tab, to name: String) async {
-        guard t.phase != .switching, t.kind == .session else { return }
+        guard t.phase != .switching, t.kind == .session, t.tool == nil || name == t.account else { return }
         await live()
         let r = running.first { $0.pid == t.pid }
         let carryOn = t.isRunning && (t.status == "busy" || t.limited)
@@ -250,6 +286,8 @@ enum Place: Hashable { case account(String), tab(UUID) }
         t.account = name
         if let sid = t.sid, r?.saved ?? sessions.contains(where: { $0.id == sid }) {
             t.start(["resume", name, sid] + (carryOn ? [Self.carryOn] : []), fresh: true)
+        } else if t.tool != nil, !t.view.getTerminal().getBufferAsData().isEmpty || before == .paused {
+            t.start(["continue", name, t.cwd], fresh: true)
         } else {
             t.start(["new", name, t.cwd], fresh: true)  // Nothing has been said yet.
         }
@@ -257,7 +295,7 @@ enum Place: Hashable { case account(String), tab(UUID) }
 
     /// Uses Claude Code's own /login, so the session and its background tasks carry on.
     func changeLive(_ t: Tab, to name: String) async {
-        guard t.isRunning, t.kind == .session, t.status != "busy" else { return }
+        guard t.isRunning, t.kind == .session, t.tool == nil, t.status != "busy" else { return }
         t.queued = nil; t.signingIn = name
         // The weekly reset time tells the accounts apart afterwards, so it has to be known.
         if usage[name]?.seven_day.map(\.expired) ?? true { await check(name) }
@@ -285,18 +323,22 @@ enum Place: Hashable { case account(String), tab(UUID) }
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         panel.message = "Choose the folder Claude should work in"; panel.prompt = "Start"
         if panel.runModal() == .OK, let url = panel.url {
-            add(Tab(account: account, title: "New session", sid: nil, cwd: url.path), ["new", account, url.path])
+            add(Tab(account: account, title: "New session", sid: nil, cwd: url.path, tool: tool(account)), ["new", account, url.path])
         }
     }
-    func signIn(_ name: String) {
-        add(Tab(kind: .signIn, account: name, title: "Sign in: \(name)", sid: nil, cwd: Backend.home), ["add", name])
+    func signIn(_ name: String, tool: Tool? = nil, existing: Bool = false) {
+        add(Tab(kind: .signIn, account: name, title: "Sign in: \(name)", sid: nil, cwd: Backend.home, tool: tool),
+            ["add", name] + (tool.map { [$0.id] } ?? []) + (existing ? ["existing"] : []))
+    }
+    func install(_ tool: Tool) {
+        add(Tab(kind: .install, account: tool.title, title: "Install \(tool.title)", sid: nil, cwd: Backend.home, tool: tool), ["install", tool.id])
     }
     func inTerminal(_ s: Session) {
-        guard let account else { return }
+        guard let account = s.account ?? account else { return }
         do { try Backend.terminal(["resume", account, s.id]) } catch { self.error = error.localizedDescription }
     }
     func requestClose(_ t: Tab) {
-        if t.isRunning && t.status == "busy" { closing = t } else { Task { await close(t) } }
+        if t.isRunning && (t.status == "busy" || t.tool != nil) { closing = t }  // Other tools do not say if they are busy. else { Task { await close(t) } }
     }
     func step(_ by: Int) {
         guard !tabs.isEmpty else { return }
