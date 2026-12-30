@@ -129,10 +129,13 @@ struct Sidebar: View {
         }
     }
 
-    var body: some View {
+    // The accounts sit below the list, not over it, so long lists cannot show through.
+    var body: some View { VStack(spacing: 0) { list; footer } }
+
+    private var list: some View {
         let library = model.library
         let recent = model.sessions(in: .overview).lazy.filter { model.openTab($0.id) == nil }.prefix(12)
-        List(selection: $model.place) {
+        return List(selection: $model.place) {
             Button { model.newSession() } label: { Label("New Session", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
                 .buttonStyle(.plain).disabled(model.account == nil).help(model.account.map { "Starts a session as \($0)" } ?? "Add an account first")
             Label("Overview", systemImage: "square.grid.2x2").tag(Place.overview)
@@ -200,10 +203,12 @@ struct Sidebar: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Divider()
-                if model.accounts.count > 5 { ScrollView { accounts }.frame(height: 190) } else { accounts }
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            if model.accounts.count > 5 { ScrollView { accounts }.frame(height: 190) } else { accounts }
             Menu {
                 Button("Account…") { adding = true }
                 Divider()
@@ -213,9 +218,8 @@ struct Sidebar: View {
             } label: { Label("Add", systemImage: "plus") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.bottom, 8)
-            }
-            .padding(.horizontal, 8)
         }
+        .padding(.horizontal, 8)
     }
 
     private func folders(_ section: UUID?) -> some View {
