@@ -1,5 +1,5 @@
 """Tests for scripts/roster. They use a temporary folder and no real accounts."""
-import importlib.machinery, importlib.util, io, json, os, sys, tempfile, time, unittest
+import importlib.machinery, importlib.util, io, json, os, re, shutil, sys, tempfile, time, unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -186,6 +186,37 @@ class OtherTools(Base):
         for name, tool, code in (("new", "codex", 1), ("home", "codex", 0), ("cx", "gemini", 0)):
             with self.assertRaises(SystemExit): self.add(name, tool, code)
         self.assertNotIn("new", roster.others())
+
+
+class Chats(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.dir)
+        for k, v in (("CHATS", self.dir + "/chats"), ("NAMES", self.dir + "/accounts.json")):
+            p = mock.patch.object(roster, k, v); p.start(); self.addCleanup(p.stop)
+
+    def started(self, *a, **k):
+        with mock.patch.object(roster, "launch") as go, mock.patch.object(roster, "running", return_value=k.get("running", [])), \
+                mock.patch.object(roster, "sessions", return_value=k.get("sessions", [])): roster.chat(*a)
+        return go.call_args
+
+    def test_new_and_resumed(self):
+        a = self.started("me", self.dir, "-", "-", "-", "-"); self.assertEqual(a.args[1], self.dir)
+        self.assertIn("stream-json", a.args[2]); self.assertNotIn("--resume", a.args[2]); self.assertNotIn("--model", a.args[2])
+        a = self.started("me", "/gone", "s1", "opus", "max", "plan", sessions=[(0, "t", self.dir, "s1")])
+        self.assertEqual(a.args[1], self.dir)  # The conversation's own folder wins.
+        self.assertEqual(a.args[2][-8:], ["--model", "opus", "--effort", "max", "--permission-mode", "plan", "--resume", "s1"])
+
+    def test_never_opened_twice(self):
+        with self.assertRaises(SystemExit): self.started("me", self.dir, "s1", "-", "-", "-", running=[{"id": "s1", "inClaudeApp": False}])
+
+    def test_only_our_own_chats_are_listed(self):
+        proj = self.dir + "/p"; os.makedirs(proj)
+        folder = self.dir + "/" + re.sub(r"[^A-Za-z0-9]", "-", proj); os.makedirs(folder); paths = {}
+        for sid, entry in (("ours", "sdk-cli"), ("script", "sdk-cli"), ("term", "cli")):
+            paths[sid] = f"{folder}/{sid}.jsonl"
+            with open(paths[sid], "w") as f: f.write(json.dumps({"type": "user", "entrypoint": entry, "cwd": proj, "message": {"content": "Hi " + sid}}) + "\n")
+        self.assertEqual(set(roster.cached_sessions(paths)), {"term"})
+        roster.note_chat("ours"); self.assertEqual(set(roster.cached_sessions(paths)), {"term", "ours"})
 
 
 if __name__ == "__main__":

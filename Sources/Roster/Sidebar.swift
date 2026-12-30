@@ -15,7 +15,7 @@ struct UsageStrip: View {
     }
     private var help: String {
         parts.map { "\($0.long): " + ($0.limit.expired ? "has reset since the last check" : "\($0.limit.text) used, \($0.limit.resetText)") }.joined(separator: "\n")
-            + (usage?.fable == nil ? "" : "\nThe Fable number updates when you use Check Now.")
+            + (usage?.fable == nil ? "" : "\nThe Fable number updates from chats, or when you use Check Now.")
     }
     var body: some View {
         if !parts.isEmpty {
@@ -58,12 +58,16 @@ struct TabRow: View {
     let inSplit: Bool
     let close: () -> Void
     @State private var hovering = false
+    private var detail: String {
+        if let q = tab.queued { return "\(tab.account) → \(q)" }
+        return [tab.account, tab.tool?.title ?? tab.chat?.summary ?? "Terminal"].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
     var body: some View {
         HStack(spacing: 8) {
             StatusDot(tab: tab)
             VStack(alignment: .leading, spacing: 1) {
                 Text(tab.title).lineLimit(1)
-                Text(tab.queued.map { "\(tab.account) → \($0)" } ?? tab.account + (tab.tool.map { " · \($0.title)" } ?? "")).font(.caption).foregroundStyle(.secondary)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(detail)
             }
             Spacer(minLength: 0)
             if hovering {
@@ -101,24 +105,37 @@ struct Sidebar: View {
     @Bindable var model: Model
     @Binding var adding: Bool
     @Binding var removing: String?
+    let open: (Session) -> Void
+
+    /// Accounts stay in view at the bottom, however long the list above gets.
+    private var accounts: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(model.accounts, id: \.self) { name in
+                let on = model.place == .account(name)
+                Button { model.place = .account(name) } label: {
+                    AccountRow(name: name, tool: model.tool(name), usage: model.usage[name])
+                        .padding(.horizontal, 8).padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+                        .background(on ? Color.primary.opacity(0.1) : .clear, in: .rect(cornerRadius: 6))
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+                .contextMenu {
+                    Button("New Session") { model.newSession(as: name) }
+                    Button("New Session in Folder…") { model.newSessionInFolder(as: name) }
+                    if model.tool(name) == nil { Button("Check Usage Now") { Task { await model.check(name) } } }
+                    Divider()
+                    Button("Remove…", role: .destructive) { removing = name }
+                }
+            }
+        }
+    }
 
     var body: some View {
         let library = model.library
+        let recent = model.sessions(in: .overview).lazy.filter { model.openTab($0.id) == nil }.prefix(12)
         List(selection: $model.place) {
+            Button { model.newSession() } label: { Label("New Session", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
+                .buttonStyle(.plain).disabled(model.account == nil).help(model.account.map { "Starts a session as \($0)" } ?? "Add an account first")
             Label("Overview", systemImage: "square.grid.2x2").tag(Place.overview)
-            if !model.accounts.isEmpty {
-                Section("Accounts") {
-                    ForEach(model.accounts, id: \.self) { name in
-                        AccountRow(name: name, tool: model.tool(name), usage: model.usage[name]).tag(Place.account(name))
-                            .contextMenu {
-                                Button("New Session…") { model.newSession(as: name) }
-                                if model.tool(name) == nil { Button("Check Usage Now") { Task { await model.check(name) } } }
-                                Divider()
-                                Button("Remove…", role: .destructive) { removing = name }
-                            }
-                    }
-                }
-            }
             if !model.tabs.isEmpty {
                 Section("Open") {
                     ForEach(model.tabs) { t in
@@ -130,6 +147,15 @@ struct Sidebar: View {
                                 Divider()
                                 Button("Close Session") { model.requestClose(t) }
                             }
+                    }
+                }
+            }
+            if !recent.isEmpty {
+                Section("Recent") {
+                    ForEach(Array(recent)) { s in
+                        Button { open(s) } label: { Text(s.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
+                            .buttonStyle(.plain).disabled(model.moving.contains(s.id)).help(s.folder)
+                            .contextMenu { OrganizeMenu(model: model, ids: [s.id]) }
                     }
                 }
             }
@@ -175,6 +201,9 @@ struct Sidebar: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Divider()
+                if model.accounts.count > 5 { ScrollView { accounts }.frame(height: 190) } else { accounts }
             Menu {
                 Button("Account…") { adding = true }
                 Divider()
@@ -183,7 +212,9 @@ struct Sidebar: View {
                 Button("Category…") { model.naming = .newCategory(sessions: []) }
             } label: { Label("Add", systemImage: "plus") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.bottom, 8)
+            }
+            .padding(.horizontal, 8)
         }
     }
 

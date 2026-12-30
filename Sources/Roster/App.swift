@@ -4,14 +4,12 @@ import AppKit
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: Model?
     private var clicks: Any?
-    /// Clicking a terminal makes its pane the one in use.
+    /// Clicking anywhere in a pane makes it the one in use.
     func watchClicks() {
         guard clicks == nil else { return }
         clicks = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in
             guard let model = self?.model, model.panes.count > 1 else { return e }
-            var v = e.window?.contentView?.hitTest(e.locationInWindow)
-            while let x = v, !(x is ClaudeTerminal) { v = x.superview }
-            if let v, let t = model.tabs.first(where: { $0.view === v }) { model.place = .tab(t.id) }
+            if let id = PaneMark.tab(at: e), model.tab?.id != id { model.place = .tab(id) }
             return e
         }
     }
@@ -48,7 +46,8 @@ import AppKit
         .defaultSize(width: 1240, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Session…") { model.newSession() }.keyboardShortcut("n").disabled(model.account == nil)
+                Button("New Session") { model.newSession() }.keyboardShortcut("n").disabled(model.account == nil)
+                Button("New Session in Folder…") { model.newSessionInFolder() }.keyboardShortcut("n", modifiers: [.command, .shift]).disabled(model.account == nil)
                 Button("Refresh") { Task { await model.refresh() } }.keyboardShortcut("r")
             }
             CommandGroup(replacing: .saveItem) {
@@ -62,6 +61,8 @@ import AppKit
                 Button("Previous Session") { model.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift]).disabled(model.tabs.isEmpty)
                 Button("Overview") { model.place = .overview }.keyboardShortcut("l")
                 Divider()
+                Button(model.tab?.chat == nil ? "Show as Chat" : "Show as Terminal") { if let t = model.tab { Task { await model.show(t, asChat: t.chat == nil) } } }
+                    .keyboardShortcut("t", modifiers: [.command, .shift]).disabled(model.tab?.kind != .session || model.tab?.tool != nil || model.tab?.status != "idle")
                 Button("Rename Session…") { if let s = model.tab?.sid { model.naming = .session(s) } }.disabled(model.tab?.sid == nil)
                 Button("Pin or Unpin Session") { if let s = model.tab?.sid { model.library.togglePin([s]) } }.disabled(model.tab?.sid == nil)
                 Divider()

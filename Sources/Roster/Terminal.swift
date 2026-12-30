@@ -51,7 +51,7 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     enum Phase: Equatable { case running, switching, paused, ended(Int32?) }
     nonisolated let id = UUID()
     let kind: Kind
-    let cwd: String
+    private(set) var cwd: String
     /// Which tool this runs; nil for Claude Code.
     let tool: Tool?
     @ObservationIgnored var started = Date.now
@@ -69,15 +69,41 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     @ObservationIgnored var folder: UUID?
     var phase: Phase = .running
     var view: ClaudeTerminal
+    /// The conversation view. Nil while this session is shown as a terminal, and for sign-ins and other tools.
+    private(set) var chat: Chat?
     @ObservationIgnored var onEnd: ((Tab, Int32?) -> Void)?
 
-    init(kind: Kind = .session, account: String, title: String, sid: String?, cwd: String, tool: Tool? = nil) {
+    init(kind: Kind = .session, account: String, title: String, sid: String?, cwd: String, tool: Tool? = nil, terminal: Bool = false) {
         self.kind = kind; self.account = account; self.title = title; self.sid = sid; self.cwd = cwd; self.tool = tool
         view = ClaudeTerminal(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
         super.init()
+        if kind == .session, tool == nil, !terminal { useChat(true) }
     }
+    /// The chat this terminal replaced, kept for its draft and settings.
+    @ObservationIgnored private var hidden: Chat?
+    /// Shows the same session as a chat or as a terminal. Start it again afterwards.
+    func useChat(_ on: Bool) {
+        guard on != (chat != nil) else { return }
+        if let chat { chat.giveBack(); hidden = chat }
+        chat = on ? Chat() : nil
+        guard let chat else { return }
+        if let hidden { chat.adopt(hidden) }
+        hidden = nil
+        chat.onEnd = { [weak self, weak chat] code in
+            guard let self, self.chat === chat, self.phase != .switching else { return }
+            chat?.giveBack()
+            self.phase = .ended(code); self.onEnd?(self, code)
+        }
+    }
+    func startChat(resume id: String?, say first: String? = nil) {
+        queued = nil; signingIn = nil; busySince = nil; started = .now
+        phase = .running; limited = false; status = "idle"
+        chat?.start(account: account, cwd: cwd, resume: id, say: first)
+    }
+    /// Only before anything has been said.
+    func move(to path: String) { cwd = path }
 
-    var pid: pid_t { view.process.shellPid }
+    var pid: pid_t { chat?.pid ?? view.process.shellPid }
     var isRunning: Bool { phase == .running }
 
     /// Runs the switcher through a login shell, so Claude gets the same PATH as in Terminal.
@@ -104,10 +130,11 @@ final class ClaudeTerminal: LocalProcessTerminalView {
     func finish() async -> Bool {
         let p = pid
         guard p > 0, kill(p, 0) == 0 else { return true }
-        kill(p, SIGTERM)
-        for _ in 0..<100 {
+        kill(p, SIGTERM); chat?.hangUp()
+        for i in 1...100 {
             if case .ended = phase { return true }
             if kill(p, 0) != 0 { return true }
+            if i % 20 == 0 { kill(p, SIGTERM) }  // A login shell that is still starting ignores the first one.
             try? await Task.sleep(for: .milliseconds(100))
         }
         return false

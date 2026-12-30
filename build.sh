@@ -3,7 +3,7 @@
 # Needs Apple's Command Line Tools: xcode-select --install
 set -e
 cd "${0:A:h}"
-VERSION="${VERSION:-1.2.0}"
+VERSION="${VERSION:-2.0.0}"
 BUILD="${BUILD_DIR:-$PWD/.build}"
 A="dist/Roster.app"; T=$(mktemp -d)
 rm -rf dist; mkdir -p "$A/Contents/MacOS" "$A/Contents/Resources" "$T/i.iconset"

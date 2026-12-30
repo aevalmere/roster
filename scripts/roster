@@ -137,7 +137,8 @@ def said(d):
 def terminal_session(sid, path):
     """A session started in Terminal, which the Claude app does not list."""
     head, tail = ends(path)
-    if next((d["entrypoint"] for d in head + tail if d.get("entrypoint")), None) != "cli": return None
+    entry = next((d["entrypoint"] for d in head + tail if d.get("entrypoint")), None)
+    if entry not in ("cli", "sdk-cli"): return None
     folder = os.path.basename(os.path.dirname(path))
     cwds = [d["cwd"] for d in head + tail if d.get("cwd")]
     cwd = next((c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == folder), cwds[0] if cwds else "")
@@ -149,7 +150,9 @@ def terminal_session(sid, path):
     if not title:
         title = next((t for t in (said(d).strip() for d in head if d.get("type") == "user" and not d.get("isMeta"))
                       if t and not t.startswith("<")), "Untitled")
-    return (os.path.getmtime(path) * 1000, " ".join(title.split())[:120], cwd, sid)
+    return (os.path.getmtime(path) * 1000, " ".join(title.split())[:120], cwd, sid, entry)
+
+CHATS = os.path.dirname(NAMES) + "/chats"  # an empty file for each session started in the app's chat view
 
 def cached_sessions(paths):
     """Terminal sessions, reading only the transcripts that changed since last time."""
@@ -175,7 +178,10 @@ def cached_sessions(paths):
         with open(tmp, "w") as f: json.dump(new, f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, file)
-    return {sid: tuple(s) for sid, (_, s) in new.items() if s and os.path.isdir(s[2])}
+    try: chats = set(os.listdir(CHATS))
+    except OSError: chats = set()
+    # Other programs also run Claude Code without a terminal; those are not sessions of yours.
+    return {sid: tuple(s[:4]) for sid, (_, s) in new.items() if s and os.path.isdir(s[2]) and (s[4:] != ["sdk-cli"] or sid in chats)}
 
 def sessions():
     have, known, out = transcripts(), set(), {}
@@ -212,12 +218,19 @@ def running():
         if not d or " ".join(w[1:6]) != " ".join(str(d.get("procStart")).split()): continue
         who = re.search(r"roster'? statusline ([A-Za-z0-9_-]+)(?: (\d+))?", w[6])
         sid = d.get("sessionId")
+        ours = d.get("entrypoint") == "cli" or bool(who and d.get("entrypoint") == "sdk-cli")
+        if who and d.get("entrypoint") == "sdk-cli" and sid in have: note_chat(sid)
         account = who and (noted_account(who.group(2) or sid) or who.group(1))
         out.append({"pid": int(w[0]), "id": sid, "status": d.get("status") or "idle", "cwd": d.get("cwd") or HOME,
                     "title": d.get("name") or "New session", "account": account,
-                    "inClaudeApp": d.get("entrypoint") != "cli", "saved": sid in have,
+                    "inClaudeApp": not ours, "saved": sid in have,
                     "limited": sid in have and hit_limit(have[sid])})
     return out
+
+def note_chat(sid):
+    if os.path.exists(f"{CHATS}/{sid}"): return
+    os.makedirs(CHATS, mode=0o700, exist_ok=True)
+    open(f"{CHATS}/{sid}", "w").close()
 
 def hit_limit(path):
     """True when the latest reply is the usage limit message."""
@@ -321,7 +334,8 @@ def statusline(name, key=None):
         name = actual or noted_account(key) or name
     if name in names(): record(name, w, d.get("session_id"))
     short = {"five_hour": "5h", "seven_day": "week"}
-    print("  ".join([name] + [f"{short[k]} {v[0]:.0f}%" for k, v in w.items()]))
+    using = [(d.get("model") or {}).get("display_name"), (d.get("effort") or {}).get("level") if isinstance(d.get("effort"), dict) else None]
+    print("  ".join([name] + [" ".join(u for u in using if u)] * any(using) + [f"{short[k]} {v[0]:.0f}%" for k, v in w.items()]))
 
 # Claude names the weekly limit of its top model only by this ID, and only in reply to a direct check.
 FABLE = "264d05e766ec"
@@ -380,15 +394,15 @@ def show_usage():
                              if w["resets"] > time.time() else f"{title} has reset")
         print(f"{n}: " + (", ".join(parts) or "not checked yet"))
 
-def with_statusline(name):
+def with_statusline(name, always=False):
     try:
         with open(HOME + "/.claude/settings.json") as f:
-            if "statusLine" in json.load(f): return []  # Keep the user's own.
+            if not always and "statusLine" in json.load(f): return []  # Keep the user's own.
     except (OSError, ValueError): pass
     return ["--settings", json.dumps({"statusLine": {
         "type": "command", "command": f"{shlex.quote(os.path.abspath(__file__))} statusline {name} {os.getpid()}"}})]
 
-def launch(name, cwd, args):
+def launch(name, cwd, args, chat=False):
     token = get(name)
     if not token: sys.exit(f"No saved token for '{name}'. Add the account again.")
     env = clean_env()
@@ -398,7 +412,7 @@ def launch(name, cwd, args):
     for p in glob.glob(who_file("*")):  # Tidy up after sessions that have ended.
         if os.path.getmtime(p) < time.time() - 30 * 86400: os.remove(p)
     exe = cli()
-    os.execve(exe, [exe] + with_statusline(name) + args, env)
+    os.execve(exe, [exe] + with_statusline(name, always=chat) + args, env)
 
 def resume(name, sid, prompt=None):
     if name in others():
@@ -411,6 +425,25 @@ def resume(name, sid, prompt=None):
     for s in sessions():
         if s[3] == sid: launch(name, s[2], ["--resume", sid] + ([prompt] if prompt else []))
     sys.exit("That session is no longer available.")
+
+def chat(name, cwd, sid, model, effort, mode):
+    """Claude Code without its terminal screen, for the app's chat view. It reads and writes JSON lines."""
+    args = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio"]
+    for flag, v in (("--model", model), ("--effort", effort), ("--permission-mode", "manual" if mode == "default" else mode)):
+        if v != "-": args += [flag, v]
+    if sid != "-":
+        if any(p["id"] == sid and not p["inClaudeApp"] for p in running()): sys.exit("That session is already open. Close it there first.")
+        args += ["--resume", sid]  # The status line marks the process as ours; it is never shown here.
+        cwd = next((s[2] for s in sessions() if s[3] == sid), cwd)
+    if not os.path.isdir(cwd): sys.exit("The folder for this session no longer exists.")
+    launch(name, cwd, args, chat=True)
+
+def limits(name, sid, text):
+    """Save the limits a chat was told about."""
+    if name not in names(): sys.exit(f"No account named '{name}'.")
+    w = limits_in(json.loads(text))
+    if w: record(name, w, None if sid == "-" else sid, exact=True)
 
 # Other tools. "home" is the setting that gives an account its own folder, so its
 # sign-in and history stay apart. Tools without one, or whose terms allow only one
@@ -631,6 +664,8 @@ if __name__ == "__main__":
         elif a[0] == "remove" and len(a) == 2: remove(a[1])
         elif a[0] == "store" and len(a) == 2: store(a[1], sys.stdin.read())  # token on stdin
         elif a[0] == "resume" and len(a) in (3, 4): resume(*a[1:])
+        elif a[0] == "chat" and len(a) == 7: chat(*a[1:])
+        elif a[0] == "limits" and len(a) == 4: limits(*a[1:])
         elif a[0] == "stop" and len(a) == 2: stop(a[1])
         elif a == ["live"]: print(json.dumps({"running": running(), "usage": all_usage()}))
         elif a[0] == "new" and len(a) == 3: launch(a[1], a[2], [])

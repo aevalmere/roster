@@ -100,7 +100,7 @@ struct PanePicker: View {
             .padding(.horizontal, 12).padding(.vertical, 6).background(Color(nsColor: .windowBackgroundColor))
             Divider()
             List {
-                Button { model.focus(pane); model.newSession() } label: { Label("New Session…", systemImage: "square.and.pencil") }
+                Button { model.focus(pane); model.newSession() } label: { Label("New Session", systemImage: "square.and.pencil") }
                 if !waiting.isEmpty {
                     Section("Open") { ForEach(waiting) { t in Button { model.focus(pane); model.place = .tab(t.id) } label: { HStack { StatusDot(tab: t); Text(t.title).lineLimit(1) } } } }
                 }
@@ -111,5 +111,17 @@ struct PanePicker: View {
             .buttonStyle(.plain)
         }
         .overlay(alignment: .top) { if model.focus == pane.id { Rectangle().fill(Color.accentColor).frame(height: 2) } }
+    }
+}
+
+/// Marks the area of a pane, so a click in it can be matched to its session.
+struct PaneMark: NSViewRepresentable {
+    let tab: UUID
+    final class Mark: NSView { var tab: UUID?; override func hitTest(_ p: NSPoint) -> NSView? { nil } }
+    @MainActor private static let marks = NSHashTable<Mark>.weakObjects()
+    func makeNSView(context: Context) -> Mark { let m = Mark(); Self.marks.add(m); return m }
+    func updateNSView(_ m: Mark, context: Context) { m.tab = tab }
+    @MainActor static func tab(at e: NSEvent) -> UUID? {
+        marks.allObjects.first { $0.window != nil && $0.window === e.window && $0.bounds.contains($0.convert(e.locationInWindow, from: nil)) }?.tab
     }
 }

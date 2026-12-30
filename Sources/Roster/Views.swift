@@ -42,13 +42,24 @@ struct TerminalPane: View {
                         Section("Switch to") {
                             ForEach(others, id: \.self) { n in Button(short(n)) { choose(n) } }
                         }
-                        Section("Switch without restarting") {
-                            ForEach(others, id: \.self) { n in Button("\(n), using the browser…") { changeLive(n) } }
+                        if tab.chat == nil {
+                            Section("Switch without restarting") {
+                                ForEach(others, id: \.self) { n in Button("\(n), using the browser…") { changeLive(n) } }
+                            }
+                            .disabled(!tab.isRunning || tab.status == "busy")
                         }
-                        .disabled(!tab.isRunning || tab.status == "busy")
                     } label: { Label(tab.account, systemImage: "person.crop.circle") }
                         .fixedSize().controlSize(.small).disabled(others.isEmpty || tab.phase == .switching)
                         .help("Switch this session to another account")
+                    }
+                    if tab.kind == .session, tab.tool == nil {
+                        Menu {
+                            Button(tab.chat == nil ? "Show as Chat" : "Show as Terminal") { Task { await model.show(tab, asChat: tab.chat == nil) } }
+                                .disabled(tab.status != "idle" || tab.phase == .switching)
+                            if !Scratch.contains(tab.cwd) || tab.chat?.isEmpty == false { Button("Show Folder in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: tab.cwd)) } }
+                            if let sid = tab.sid { Divider(); OrganizeMenu(model: model, ids: [sid]) }
+                        } label: { Image(systemName: "ellipsis") }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Session options")
                     }
                     if let pane {
                         Button { model.closePane(pane) } label: { Image(systemName: "xmark").font(.caption) }
@@ -72,16 +83,21 @@ struct TerminalPane: View {
                 notice("Follow the sign-in steps below and approve \(n) in your browser. The account shown here updates after Claude’s next reply.",
                        "person.badge.key", "Dismiss") { tab.signingIn = nil }
             }
-            TerminalHost(view: tab.view, focused: focused)
-                .padding(.leading, 8).padding(.top, 6)
-                .background(Color(nsColor: ClaudeTerminal.background(dark: scheme == .dark)))
-                .overlay { if tab.phase == .switching { ProgressView("Switching account…").padding(24).background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 8)) } }
-            if tab.phase == .paused {
+            Group {
+                if let chat = tab.chat { ChatView(tab: tab, chat: chat, model: model, focused: focused) }
+                else {
+                    TerminalHost(view: tab.view, focused: focused)
+                        .padding(.leading, 8).padding(.top, 6)
+                        .background(Color(nsColor: ClaudeTerminal.background(dark: scheme == .dark)))
+                }
+            }
+                .overlay { if tab.phase == .switching { ProgressView("Restarting Claude…").padding(24).background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 8)) } }
+            if tab.phase == .paused, tab.chat == nil {
                 notice("This session was open last time.", "clock.arrow.circlepath", "Close", close) {
                     Button("Reopen as \(tab.account)") { Task { await model.reopen(tab) } }.buttonStyle(.borderedProminent)
                 }
             }
-            if case .ended(let code) = tab.phase {
+            if case .ended(let code) = tab.phase, tab.chat == nil || tab.chat?.problem != nil {
                 HStack {
                     Text(tab.kind == .install ? "The install did not finish." : tab.kind == .signIn ? "Sign-in did not finish." : code == 0 ? "This session has ended." : "This session stopped.")
                     Spacer()
@@ -93,6 +109,7 @@ struct TerminalPane: View {
                 .padding(.horizontal, 12).padding(.vertical, 8).background(Color(nsColor: .windowBackgroundColor))
             }
         }
+        .background { PaneMark(tab: tab.id) }
         .overlay(alignment: .top) { if pane != nil && focused { Rectangle().fill(Color.accentColor).frame(height: 2) } }
         .confirmationDialog("Claude is still working", isPresented: .init(
             get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { n in
@@ -141,7 +158,7 @@ struct ContentView: View {
 
     private var window: some View {
         NavigationSplitView {
-            Sidebar(model: model, adding: $adding, removing: $removing).navigationSplitViewColumnWidth(min: 200, ideal: 270, max: 380)
+            Sidebar(model: model, adding: $adding, removing: $removing) { requestOpen($0) }.navigationSplitViewColumnWidth(min: 200, ideal: 270, max: 380)
         } detail: {
             Group {
                 if model.tab != nil { SplitArea(model: model) }
@@ -169,7 +186,8 @@ struct ContentView: View {
                         .help("Show another session beside this one")
                 }
                 Menu {
-                    ForEach(model.accounts, id: \.self) { a in Button("As \(a)…") { model.newSession(as: a) } }
+                    Button("In a Folder…") { model.newSessionInFolder() }
+                    Section("As") { ForEach(model.accounts, id: \.self) { a in Button(a) { model.newSession(as: a) } } }
                 } label: { Label("New Session", systemImage: "square.and.pencil") } primaryAction: { model.newSession() }
                     .disabled(model.account == nil).help("Start a new session as \(model.account ?? "")")
             }

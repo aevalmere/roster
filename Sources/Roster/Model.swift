@@ -14,7 +14,7 @@ struct Session: Codable, Identifiable, Hashable {
     var folder: String { shortFolder(cwd) }
 }
 func shortFolder(_ cwd: String) -> String {
-    cwd.contains("/scratch-workspaces/") ? "No folder" : (cwd as NSString).abbreviatingWithTildeInPath
+    cwd.contains("/scratch-workspaces/") || Scratch.contains(cwd) ? "No folder" : (cwd as NSString).abbreviatingWithTildeInPath
 }
 struct Limit: Codable, Hashable {
     let percent, resets: Double
@@ -101,7 +101,7 @@ enum Backend {
     }
 }
 
-struct SavedTab: Codable { let sid: String?; let account, title, cwd: String; var pane: Int? }
+struct SavedTab: Codable { let sid: String?; let account, title, cwd: String; var pane: Int?; var terminal: Bool?; var choice: Choice? }
 
 /// What the main area shows.
 enum Place: Hashable { case overview, pinned, archived, account(String), folder(UUID), category(UUID), tab(UUID) }
@@ -288,8 +288,8 @@ enum Arrangement: String, CaseIterable, Identifiable {
             guard let r = l.running.first(where: { $0.pid == t.pid }) else { continue }
             if t.sid != r.id { t.sid = r.id }
             fileNew(t)
-            follow(t, r)
-            let name = r.id.flatMap { library.names[$0] } ?? session(r.id)?.title ?? r.title
+            if t.chat == nil { follow(t, r) }  // A chat already told us.
+            let name = r.id.flatMap { library.names[$0] } ?? session(r.id)?.title ?? (t.chat == nil ? r.title : t.chat?.firstPrompt ?? t.title)
             if t.title != name { t.title = name }
         }
         save()
@@ -312,29 +312,86 @@ enum Arrangement: String, CaseIterable, Identifiable {
         t.folder = nil
         if library.folders.contains(where: { $0.id == f }) { library.file([sid], in: f) }
     }
+    /// Before starting over without a conversation: the next one goes in the same folder.
+    private func startOver(_ t: Tab) {
+        if let sid = t.sid, let f = library.filed[sid] { library.file([sid], in: nil); t.folder = f }
+        t.sid = nil
+    }
     private func follow(_ t: Tab, _ r: Running) {
         if let a = r.account, t.account != a { t.account = a }  // Changed with /login.
         if t.signingIn != nil, t.signingIn == t.account { t.signingIn = nil }
+        follow(t, status: r.status, limited: r.limited)
+    }
+    private func follow(_ t: Tab, status: String, limited: Bool) {
         let old = t.status
-        if old != r.status { t.status = r.status }
-        if r.limited && !t.limited { notifier.post(t, "\(t.account) has reached its limit.") }
-        if t.limited != r.limited { t.limited = r.limited }
-        if r.status == "busy" { if t.busySince == nil { t.busySince = .now } }
+        if old != status { t.status = status }
+        if limited && !t.limited { notifier.post(t, "\(t.account) has reached its limit.") }
+        if t.limited != limited { t.limited = limited }
+        if status == "busy" { if t.busySince == nil { t.busySince = .now } }
         else {
-            if old != r.status, !r.limited {
-                if r.status != "idle" { notifier.post(t, "Claude needs your answer.") }
+            if old != status, !limited {
+                if status != "idle" { notifier.post(t, "Claude needs your answer.") }
                 else if let b = t.busySince, Date.now.timeIntervalSince(b) > 10 { notifier.post(t, "Claude has finished.") }
             }
             t.busySince = nil
-            if r.status == "idle", let q = t.queued { t.queued = nil; Task { await change(t, to: q) } }
+            if status == "idle", let q = t.queued { t.queued = nil; Task { await change(t, to: q) } }
         }
+    }
+
+    /// Connects a session to the rest of the app.
+    private func connect(_ t: Tab) {
+        t.onEnd = { [weak self] t, code in self?.ended(t, code) }
+        guard let chat = t.chat else { return }
+        chat.onChange = { [weak self, weak t, weak chat] in
+            guard let self, let t, let chat, t.phase == .running else { return }
+            self.follow(t, status: chat.status, limited: chat.limited)
+            self.save()
+        }
+        chat.onID = { [weak self, weak t] id in
+            guard let self, let t else { return }
+            Chat.mark(id); t.sid = id; self.fileNew(t); self.save()
+        }
+        chat.onLimits = { [weak self, weak t] info in
+            guard let self, let t, self.reported[t.account] != info else { return }
+            self.reported[t.account] = info
+            let account = t.account, sid = t.sid ?? "-"
+            Task { _ = try? await Backend.background(["limits", account, sid, info]) }
+        }
+    }
+    @ObservationIgnored private var reported: [String: String] = [:]
+    /// Starts Claude in a tab, carrying on with its conversation when there is one.
+    private func begin(_ t: Tab, _ sid: String?, carryOn: Bool = false) {
+        if t.chat != nil {
+            t.startChat(resume: sid, say: carryOn ? Self.carryOn : nil)
+        } else if let sid { t.start(["resume", t.account, sid] + (carryOn ? [Self.carryOn] : []), fresh: true) }
+        else { t.start(["new", t.account, t.cwd], fresh: true) }
+    }
+    /// Sends a message, starting the session first if it is not running.
+    func say(_ t: Tab, _ text: String, _ files: [Attachment] = []) async {
+        guard let chat = t.chat else { return }
+        if !t.isRunning { await reopen(t) }
+        guard t.isRunning else { chat.typed = text; chat.attached = files; return }
+        chat.send(text, files)
+        if t.title == "New session", let p = chat.waiting.last?.shown.split(separator: "\n").first { t.title = String(p.prefix(60)) }
+    }
+    /// The same session as a chat or as a terminal.
+    func show(_ t: Tab, asChat: Bool) async {
+        guard t.kind == .session, t.tool == nil, (t.chat != nil) != asChat, t.status == "idle", t.phase != .switching else { return }
+        await live()
+        let saved = t.sid.flatMap { sid in process(sid)?.saved == true || session(sid) != nil || t.chat?.isEmpty == false ? sid : nil }, ran = t.isRunning, before = t.phase
+        t.phase = .switching
+        guard await t.finish() else { t.phase = before; error = "The session did not stop, so the view was not changed."; return }
+        t.useChat(asChat); connect(t)
+        if ran || !asChat { begin(t, saved) } else { t.phase = .paused }
+        save()
     }
 
     // MARK: Remembering open sessions
 
     private func save() {
         guard restored else { return }
-        let list = tabs.compactMap { t in t.kind == .session && (t.sid != nil || t.tool != nil) ? SavedTab(sid: t.sid, account: t.account, title: t.title, cwd: t.cwd, pane: panes.count > 1 ? panes.firstIndex { $0.tab == t.id } : nil) : nil }
+        let list = tabs.compactMap { t in t.kind == .session && (t.sid != nil || t.tool != nil) ? SavedTab(sid: t.sid, account: t.account, title: t.title, cwd: t.cwd, pane: panes.count > 1 ? panes.firstIndex { $0.tab == t.id } : nil,
+                                                                                                              terminal: t.tool == nil && t.chat == nil ? true : nil, choice: t.chat?.choice) : nil }
         let data = try? JSONEncoder().encode(list)
         if data != UserDefaults.standard.data(forKey: "tabs") { UserDefaults.standard.set(data, forKey: "tabs") }
     }
@@ -346,8 +403,9 @@ enum Arrangement: String, CaseIterable, Identifiable {
             let tool = tool(s.account)
             if let sid = s.sid { guard process(sid) == nil, session(sid) != nil else { continue } }
             else if tool == nil { continue }
-            let t = Tab(account: s.account, title: s.title, sid: s.sid, cwd: s.cwd, tool: tool)
-            t.phase = .paused; t.onEnd = { [weak self] t, code in self?.ended(t, code) }
+            let t = Tab(account: s.account, title: s.title, sid: s.sid, cwd: s.cwd, tool: tool, terminal: s.terminal == true)
+            t.phase = .paused; connect(t)
+            if let c = s.choice { t.chat?.choice = c }
             tabs.append(t)
             if let p = s.pane { shown.append((p, t.id)) }
         }
@@ -392,12 +450,12 @@ enum Arrangement: String, CaseIterable, Identifiable {
     func process(_ sid: String) -> Running? { runningByID[sid] }
     func openTab(_ sid: String) -> Tab? { tabs.first { $0.sid == sid && ($0.isRunning || $0.phase == .switching) } }
 
-    private func add(_ t: Tab, _ args: [String]) {
-        t.onEnd = { [weak self] t, code in self?.ended(t, code) }
+    private func add(_ t: Tab, _ args: [String] = [], carryOn: Bool = false) {
+        connect(t)
         if case .folder(let f) = place, t.kind == .session, t.sid == nil { t.folder = f }
         tabs.append(t); place = .tab(t.id)
         notifier.prepare()
-        t.start(args)
+        if t.chat != nil { begin(t, t.sid, carryOn: carryOn) } else { t.start(args) }
     }
     private func ended(_ t: Tab, _ code: Int32?) {
         Task {
@@ -414,20 +472,24 @@ enum Arrangement: String, CaseIterable, Identifiable {
         guard let name = s.account ?? name ?? account, moving.insert(s.id).inserted else { return }
         defer { moving.remove(s.id) }
         await live()
-        var args = ["resume", name, s.id]
+        var carryOn = false
         if let r = process(s.id) {
             if r.inClaudeApp {
                 guard r.status == "idle" else { error = "The Claude app is working on “\(s.title)” right now. Stop it there, then open it here."; return }
             } else {
-                if r.status == "busy" || r.limited { args.append(Self.carryOn) }
+                carryOn = r.status == "busy" || r.limited
                 do { _ = try await Backend.background(["stop", s.id]) } catch { self.error = error.localizedDescription; return }
             }
         }
+        var draft: Chat?, terminal = false
         for old in tabs where old.sid == s.id && !old.isRunning {  // Take its place, also in a split.
+            draft = old.chat; terminal = old.kind == .session && old.tool == nil && old.chat == nil
             tabs.removeAll { $0.id == old.id }
             if let i = panes.firstIndex(where: { $0.tab == old.id }) { panes[i].tab = nil; focus = panes[i].id }
         }
-        add(Tab(account: name, title: s.title, sid: s.id, cwd: s.cwd, tool: tool(name)), args)
+        let t = Tab(account: name, title: s.title, sid: s.id, cwd: s.cwd, tool: tool(name), terminal: terminal)
+        if let draft { t.chat?.adopt(draft) }
+        add(t, ["resume", name, s.id] + (carryOn ? [Self.carryOn] : []), carryOn: carryOn)
     }
 
     /// Same tab, same conversation, different account.
@@ -443,18 +505,18 @@ enum Arrangement: String, CaseIterable, Identifiable {
             error = "The session did not stop, so the account was not changed."; return
         }
         t.account = name
-        if let sid = t.sid, r?.saved ?? (session(sid) != nil) {
-            t.start(["resume", name, sid] + (carryOn ? [Self.carryOn] : []), fresh: true)
+        if let sid = t.sid, r?.saved == true || session(sid) != nil || t.chat?.isEmpty == false {
+            begin(t, sid, carryOn: carryOn)
         } else if t.tool != nil, !t.view.getTerminal().getBufferAsData().isEmpty || before == .paused {
             t.start(["continue", name, t.cwd], fresh: true)
         } else {
-            t.start(["new", name, t.cwd], fresh: true)  // Nothing has been said yet.
+            startOver(t); begin(t, nil)  // Nothing has been said yet.
         }
     }
 
     /// Uses Claude Code's own /login, so the session and its background tasks carry on.
     func changeLive(_ t: Tab, to name: String) async {
-        guard t.isRunning, t.kind == .session, t.tool == nil, t.status != "busy" else { return }
+        guard t.isRunning, t.kind == .session, t.tool == nil, t.chat == nil, t.status != "busy" else { return }
         t.queued = nil; t.signingIn = name
         // The weekly reset time tells the accounts apart afterwards, so it has to be known.
         if usage[name]?.seven_day.map(\.expired) ?? true { await check(name) }
@@ -476,14 +538,36 @@ enum Arrangement: String, CaseIterable, Identifiable {
 
     func isFull(_ t: Tab) -> Bool { t.isRunning && t.kind == .session && t.limited }
 
-    func newSession(as name: String? = nil) {
+    /// Starts right away. Without a folder, the session gets a private one of its own.
+    func newSession(as name: String? = nil, in folder: String? = nil) {
         guard let account = name ?? account else { return }
+        do {
+            let path = try folder ?? Scratch.make()
+            add(Tab(account: account, title: "New session", sid: nil, cwd: path, tool: tool(account)), ["new", account, path])
+        } catch { self.error = "Could not make a place for the session. \(error.localizedDescription)" }
+    }
+    func newSessionInFolder(as name: String? = nil) { if let u = Self.askFolder() { newSession(as: name, in: u.path) } }
+    static func askFolder() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
-        panel.message = "Choose the folder Claude should work in"; panel.prompt = "Start"
-        if panel.runModal() == .OK, let url = panel.url {
-            add(Tab(account: account, title: "New session", sid: nil, cwd: url.path, tool: tool(account)), ["new", account, url.path])
-        }
+        panel.message = "Choose the folder Claude should work in. Pick only folders you trust, since a project can include its own settings for Claude."; panel.prompt = "Choose"
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+    /// Project folders you worked in lately.
+    var recentFolders: [String] {
+        var seen: Set<String> = []
+        return Array(sessions.lazy.map(\.cwd).filter { shortFolder($0) != "No folder" && $0 != Backend.home && seen.insert($0).inserted }.prefix(8))
+    }
+    /// Changes where a session works, before anything has been said in it.
+    func move(_ t: Tab, to path: String?) async {
+        guard let chat = t.chat, chat.isEmpty, t.phase != .switching, path != t.cwd, path != nil || !Scratch.contains(t.cwd) else { return }
+        let before = t.phase, old = t.cwd
+        do {
+            let new = try path ?? Scratch.make()
+            t.phase = .switching
+            guard await t.finish() else { t.phase = before; error = "The session did not stop, so the folder was not changed."; return }
+            t.move(to: new); startOver(t); begin(t, nil); Scratch.tidy(old)
+        } catch { self.error = "Could not change the folder. \(error.localizedDescription)" }
     }
     func signIn(_ name: String, tool: Tool? = nil, existing: Bool = false) {
         add(Tab(kind: .signIn, account: name, title: "Sign in: \(name)", sid: nil, cwd: Backend.home, tool: tool),
@@ -516,8 +600,10 @@ enum Arrangement: String, CaseIterable, Identifiable {
     }
     func close(_ t: Tab) async {
         t.onEnd = nil
-        guard await t.finish() else { error = "The session did not stop. Type /exit in it, then try again."; return }
-        remove(t); save(); await refresh(quiet: true)
+        guard await t.finish() else { connect(t); error = "The session did not stop. Try again in a moment."; return }
+        remove(t); save()
+        if t.chat?.isEmpty == true { Scratch.tidy(t.cwd) }
+        await refresh(quiet: true)
     }
     func forget(_ name: String) async {
         do { _ = try await Backend.background(["remove", name]) } catch { self.error = error.localizedDescription }

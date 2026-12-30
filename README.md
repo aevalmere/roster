@@ -4,7 +4,7 @@ A Mac app for managing your own AI coding accounts and sessions, such as work an
 
 > **Unofficial.** Roster is an independent project. It is not made by, affiliated with or endorsed by Anthropic, OpenAI, Google, GitHub or Freebuff. Their names are their trademarks.
 
-![The Roster overview: usage for three accounts, open sessions, folders and categories, with sample data](docs/screenshot.png)
+![A Claude chat in Roster, with the model, effort and Ultracode shown and usage for three accounts, using sample data](docs/screenshot.png)
 
 ## Install
 
@@ -23,12 +23,15 @@ You need:
 ## Use it
 
 1. Click **Add Account**, choose the tool, name the account and sign in.
-2. Pick an account, then open a session or start a new one with `Command N`.
+2. Press `Command N` and type. You don't need a folder; to work in a project, pick its folder below the message box.
 3. For Claude, use the account menu at the top right to move a session to a different account.
 
 What you get:
 
-- Each tool in a full terminal inside the app, with up to four sessions side by side
+- Claude as a chat: formatted replies, steps you can fold open, and buttons for permissions, questions and plans
+- The model, effort level and Ultracode always in view, and changed from the same menu
+- A full terminal whenever you want one (`Shift Command T`), and for every other tool
+- Up to four sessions side by side
 - Usage next to every account name, for Claude and Codex: `S` is the 5-hour session limit, `W` the week, and `F` the week on Fable (Claude only)
 - An overview of usage, open sessions, pins and recent work
 - Folders, sections, categories, pins, your own session names and an archive
@@ -39,6 +42,11 @@ Right-click a session, or use its `…` button, to rename, pin, file, categorize
 
 | Shortcut | Does |
 |---|---|
+| `Command N` | New session, no folder needed |
+| `Shift Command N` | New session in a folder |
+| `Return` / `Shift Return` | Send / new line |
+| `Escape` | Stop Claude |
+| `Shift Command T` | Switch between chat and terminal |
 | `Command D` | Add a pane |
 | `Shift Command D` | Close the pane and keep its session open |
 | `Option Command ]` or `[` | Next or previous pane |
@@ -67,6 +75,8 @@ Right-click a session, or use its `…` button, to rename, pin, file, categorize
 - Claude login tokens come from `claude setup-token` and are kept in your Mac's Keychain. Roster hands them only to Claude Code.
 - Roster has no server, analytics or tracking.
 - It reads your sessions in `~/.claude` and in those folders, and keeps account names, usage percentages, and session IDs, titles and folders in `~/.local/share/roster`.
+- Sessions without a folder work in a private one in `~/.local/share/roster/scratch`. Files Claude makes there stay until you delete them.
+- The chat view runs the same Claude Code program through its own [structured mode](https://code.claude.com/docs/en/headless), and counts toward your plan the same way.
 - **Check Now** and **Check All** send one tiny message per Claude account, because limits only arrive with a reply. They never run by themselves, except when you switch without restarting and that account's limits aren't known yet.
 
 ## Before you use it
@@ -76,16 +86,17 @@ Only add accounts that belong to you. You are responsible for following [Anthrop
 ## Known limits
 
 - The app is not notarized by Apple. The install command works as is, but if you download the zip in a browser, macOS will block it the first time.
-- Switching accounts restarts Claude Code, which stops background tasks. **Switch without restarting** uses Claude Code's own `/login` instead.
+- Switching accounts restarts Claude Code, which stops background tasks. In the terminal view, **Switch without restarting** uses Claude Code's own `/login` instead.
+- A few commands, such as `/login` and `/config`, only work in the terminal view.
 - It relies on files Claude Code keeps on your Mac, so a Claude Code update could break parts of it. Last tested with 2.1.358. The same goes for the other tools.
-- If you set your own Claude Code status line, Roster keeps it. Usage then updates only when you click **Check Now**, and account labels do not follow `/login`.
-- The Fable number only updates with **Check Now**, because open sessions do not report it.
+- If you set your own Claude Code status line, Roster keeps it. Terminal sessions then don't update usage, and their account labels do not follow `/login`.
+- The Fable number updates from chats and with **Check Now**. Terminal sessions do not report it.
 - Custom `CLAUDE_CONFIG_DIR` folders are not supported.
 - Codex keeps its own small background service running after you close a session.
 
 ## Remove it
 
-Remove your accounts in the app first, which deletes their saved tokens. Then quit Roster and run this, which also deletes the sign-ins and history of your Codex, Gemini CLI and Copilot accounts in Roster:
+Remove your accounts in the app first, which deletes their saved tokens. Then quit Roster and run this, which also deletes the sign-ins and history of your Codex, Gemini CLI and Copilot accounts in Roster, **and any files made in sessions without a folder**:
 
 ```bash
 rm -rf ~/Applications/Roster.app ~/.local/share/roster
